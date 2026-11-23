@@ -425,8 +425,10 @@
                       <button id="btnImportTextSubtitle" type="button" class="btn-outline btn-sm" title="匯入 .srt 或 .lrc 時間軸">⏱️ SRT/LRC</button>
                     </div>
                     <div class="text-dock-rec-row">
-                      <select id="textMicSelect" class="ppt-shape-select" style="flex:1; min-width:120px;" title="選擇錄音麥克風裝置">
+                      <select id="textMicSelect" class="ppt-shape-select" style="flex:1; min-width:120px;" title="選擇錄音來源（麥克風 / 本機系統聲音 / 混音）">
                         <option value="">🎙️ 預設麥克風</option>
+                        <option value="__system_audio__">🔊 本機系統聲音（電腦播放音）</option>
+                        <option value="__system_plus_mic__">🎛️ 系統聲音 ＋ 麥克風混音</option>
                       </select>
                       <button id="btnRefreshTextMics" type="button" class="btn-outline btn-sm" title="重新偵測麥克風並讀取真實裝置名稱">🔄</button>
                       <button id="btnTextRecordToggle" type="button" class="btn btn-sm btn-rec-idle" title="開始/停止錄音 (.webm 存進素材列，退出不刪除)">🎙️ 開始錄音</button>

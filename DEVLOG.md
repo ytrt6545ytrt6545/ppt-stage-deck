@@ -1,5 +1,19 @@
 # PPT Stage Deck - 開發與踩坑日誌 (DEVLOG)
 
+## [v1.0.44] - 2026-11-23 (方案 A 落地 · 新增「🔊 本機系統聲音（電腦播放音）」與「🎛️ 系統聲音＋麥克風混音」內建錄製 ＋ 49/49 全綠)
+### 需求與實裝落地
+1. **【長官指令】「沒有本機系統發出的聲音可以錄 ➔ 方案 A」**：
+   - **下拉選單新增兩大系統音訊來源 ([index.html](file:///d:/AI-made/projects/ppt-stage-deck/public/index.html)、[app.js](file:///d:/AI-made/projects/ppt-stage-deck/public/app.js))**：
+     - `🔊 本機系統聲音（電腦播放音）`（`__system_audio__`）：透過瀏覽器原生 `getDisplayMedia({ video: true, audio: true, systemAudio: 'include' })` 僅抽取音訊軌錄製 `.webm`，免裝任何驅動即可錄製電腦播放的所有聲音。
+     - `🎛️ 系統聲音 ＋ 麥克風混音`（`__system_plus_mic__`）：透過 `AudioContext.createMediaStreamDestination()` 即時混合系統輸出音訊與麥克風人聲。
+   - **防呆與資源釋放閉環**：
+     - 若分享視窗忘記勾選「同時分享系統音訊」，立即釋放串流並提示清楚的中文指引；
+     - 監聽音軌 `ended` 事件，若使用者從系統上方橫條按「停止共用」，自動觸發 `finishActiveRecording()` 完成存檔並統一執行 `recordingCleanup()` 釋放所有 tracks 與混音 `AudioContext`。
+2. **測試鎖定與驗收**：
+   - 於 [text-deck.test.mjs](file:///d:/AI-made/projects/ppt-stage-deck/test/text-deck.test.mjs) 新增 `[TextDeck-8]`；
+   - 專案標準指令 `npm test`：**49/49 測試 100% 全數通過（Exit Code 0）**！
+
+
 ## [v1.0.43] - 2026-11-23 (主控台獨立 `--app` 視窗麥克風 Permission denied 根治 ＋ 本機 Profile 預授權 ＋ 中文排解引導 ＋ 48/48 全綠)
 ### 需求與實裝落地
 1. **【長官回報】主控台獨立視窗點「開始錄音」跳 `127.0.0.1:8890 顯示 無法啟動麥克風錄音：Permission denied`**：

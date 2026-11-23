@@ -372,3 +372,16 @@ test('[TextDeck-7] 主控台獨立 Profile 麥克風預授權 (ensureDeskProfile
     fs.rmSync(tmpProfile, { recursive: true, force: true });
   }
 });
+
+test('[TextDeck-8] 方案 A 本機系統聲音與系統＋麥克風混音錄製硬鎖審查', () => {
+  const projectRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..');
+  const indexHtml = fs.readFileSync(path.join(projectRoot, 'public', 'index.html'), 'utf8');
+  const appJs = fs.readFileSync(path.join(projectRoot, 'public', 'app.js'), 'utf8');
+
+  assert.ok(indexHtml.includes('value="__system_audio__"'), 'index.html 下拉選單必須提供本機系統聲音選項');
+  assert.ok(indexHtml.includes('value="__system_plus_mic__"'), 'index.html 下拉選單必須提供系統聲音＋麥克風混音選項');
+  assert.ok(appJs.includes('getDisplayMedia') && appJs.includes("systemAudio: 'include'"), 'app.js 必須透過 getDisplayMedia 擷取系統音訊');
+  assert.ok(appJs.includes('createMediaStreamDestination'), 'app.js 必須支援 Web Audio API 系統音＋麥克風即時混音');
+  assert.ok(appJs.includes('未偵測到系統音訊'), 'app.js 必須在未勾選分享系統音訊時給予明確中文防呆提示');
+  assert.ok(appJs.includes('finishActiveRecording') && appJs.includes('recordingCleanup'), 'app.js 必須支援停止共用自動收尾與完整音軌/AudioContext 釋放');
+});

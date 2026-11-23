@@ -3675,6 +3675,7 @@ let textEditorDraft = normalizeTextDeckPayload({
 let textPreviewDebounceTimer = null;
 let mediaRecorderInstance = null;
 let recordingStream = null;
+let recordingCleanup = null;
 let recordingChunks = [];
 let recordingStartedAt = 0;
 let recordingTimerInterval = null;
@@ -4037,7 +4038,11 @@ async function refreshMicDeviceList({ force = false, requestPermission = false }
     if (!force && signature === lastEnumeratedMicsSignature && micSelect.options.length > 1) return;
     lastEnumeratedMicsSignature = signature;
     const prevVal = micSelect.value;
-    micSelect.innerHTML = '<option value="">🎙️ 預設麥克風</option>';
+    micSelect.innerHTML = [
+      '<option value="">🎙️ 預設麥克風</option>',
+      '<option value="__system_audio__">🔊 本機系統聲音（電腦播放音）</option>',
+      '<option value="__system_plus_mic__">🎛️ 系統聲音 ＋ 麥克風混音</option>'
+    ].join('');
     audioInputs.forEach((d, idx) => {
       const opt = document.createElement('option');
       opt.value = d.deviceId;
@@ -4301,16 +4306,109 @@ function initTextDockSystem() {
     }
   });
 
-  // 內建 .webm 錄音（支援選擇麥克風 ＋ 邊錄邊打點 ＋ 存入 assets/recordings 退出不刪除）
+  // 內建 .webm 錄音（支援麥克風 / 本機系統聲音 / 系統＋麥克風混音 ＋ 邊錄邊打點 ＋ 存入 assets/recordings 退出不刪除）
+  async function acquireRecordingSource(micId) {
+    if (micId === '__system_audio__' || micId === '__system_plus_mic__') {
+      if (!navigator.mediaDevices?.getDisplayMedia) {
+        throw new Error('目前瀏覽器不支援系統音訊擷取 (getDisplayMedia)。');
+      }
+      const displayStream = await navigator.mediaDevices.getDisplayMedia({
+        video: true,
+        audio: true,
+        systemAudio: 'include'
+      });
+      const sysAudioTracks = displayStream.getAudioTracks();
+      if (sysAudioTracks.length === 0) {
+        displayStream.getTracks().forEach((t) => t.stop());
+        throw new Error(
+          '未偵測到系統音訊！\n\n請在分享視窗中選擇「整個螢幕」並務必勾選左下角「同時分享系統音訊」（或選指定分頁並勾選「同時分享分頁音訊」）。'
+        );
+      }
+
+      if (micId === '__system_audio__') {
+        const audioOnlyStream = new MediaStream(sysAudioTracks);
+        return {
+          recordStream: audioOnlyStream,
+          watchTracks: sysAudioTracks,
+          cleanup: () => {
+            displayStream.getTracks().forEach((t) => t.stop());
+          }
+        };
+      }
+
+      // 系統聲音 ＋ 麥克風即時混音
+      let micStream = null;
+      try {
+        micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      } catch (micErr) {
+        displayStream.getTracks().forEach((t) => t.stop());
+        throw micErr;
+      }
+
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      const mixCtx = new AudioCtx();
+      const dest = mixCtx.createMediaStreamDestination();
+      const sysSrc = mixCtx.createMediaStreamSource(new MediaStream(sysAudioTracks));
+      const micSrc = mixCtx.createMediaStreamSource(micStream);
+      sysSrc.connect(dest);
+      micSrc.connect(dest);
+
+      return {
+        recordStream: dest.stream,
+        watchTracks: sysAudioTracks,
+        cleanup: () => {
+          try { sysSrc.disconnect(); } catch {}
+          try { micSrc.disconnect(); } catch {}
+          try { mixCtx.close().catch(() => {}); } catch {}
+          displayStream.getTracks().forEach((t) => t.stop());
+          micStream.getTracks().forEach((t) => t.stop());
+        }
+      };
+    }
+
+    const constraints = {
+      audio: micId ? { deviceId: { exact: micId } } : true
+    };
+    const micStream = await navigator.mediaDevices.getUserMedia(constraints);
+    await refreshMicDeviceList({ force: true });
+    return {
+      recordStream: micStream,
+      watchTracks: micStream.getAudioTracks(),
+      cleanup: () => {
+        micStream.getTracks().forEach((t) => t.stop());
+      }
+    };
+  }
+
+  function finishActiveRecording() {
+    if (!isRecordingActive) return;
+    isRecordingActive = false;
+    stopRecordingMeter();
+    if (recordingTimerInterval) {
+      clearInterval(recordingTimerInterval);
+      recordingTimerInterval = null;
+    }
+    if (recBtn) {
+      recBtn.textContent = '🎙️ 開始錄音';
+      recBtn.classList.remove('btn-rec-active');
+      recBtn.classList.add('btn-rec-idle');
+    }
+    if (markCueBtn && !isReCueMode) markCueBtn.style.display = 'none';
+    if (recTimerEl) recTimerEl.style.display = 'none';
+    try {
+      if (mediaRecorderInstance && mediaRecorderInstance.state !== 'inactive') {
+        mediaRecorderInstance.stop();
+      }
+    } catch {}
+  }
+
   recBtn?.addEventListener('click', async () => {
     if (!isRecordingActive) {
       try {
         const micId = document.getElementById('textMicSelect')?.value || '';
-        const constraints = {
-          audio: micId ? { deviceId: { exact: micId } } : true
-        };
-        recordingStream = await navigator.mediaDevices.getUserMedia(constraints);
-        await refreshMicDeviceList({ force: true });
+        const acquired = await acquireRecordingSource(micId);
+        recordingStream = acquired.recordStream;
+        recordingCleanup = acquired.cleanup;
         const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
           ? 'audio/webm;codecs=opus'
           : 'audio/webm';
@@ -4323,6 +4421,13 @@ function initTextDockSystem() {
           textEditorDraft.cues[0] = 0;
           activeCueStepIndex = layout.sentences.length > 1 ? 1 : 0;
         }
+
+        // 若使用者從系統分享橫條手動點擊「停止共用」，自動優雅結束並存檔
+        (acquired.watchTracks || []).forEach((track) => {
+          track.addEventListener('ended', () => {
+            if (isRecordingActive) finishActiveRecording();
+          }, { once: true });
+        });
 
         mediaRecorderInstance.ondataavailable = (ev) => {
           if (ev.data && ev.data.size > 0) recordingChunks.push(ev.data);
@@ -4357,7 +4462,8 @@ function initTextDockSystem() {
             console.error('[TextDock] Recording upload failed:', err);
           } finally {
             stopRecordingMeter();
-            recordingStream?.getTracks().forEach((t) => t.stop());
+            try { recordingCleanup?.(); } catch {}
+            recordingCleanup = null;
             recordingStream = null;
           }
         };
@@ -4384,20 +4490,7 @@ function initTextDockSystem() {
         window.alert(formatMicPermissionError(err));
       }
     } else {
-      isRecordingActive = false;
-      stopRecordingMeter();
-      if (recordingTimerInterval) {
-        clearInterval(recordingTimerInterval);
-        recordingTimerInterval = null;
-      }
-      recBtn.textContent = '🎙️ 開始錄音';
-      recBtn.classList.remove('btn-rec-active');
-      recBtn.classList.add('btn-rec-idle');
-      if (markCueBtn && !isReCueMode) markCueBtn.style.display = 'none';
-      if (recTimerEl) recTimerEl.style.display = 'none';
-      try {
-        mediaRecorderInstance?.stop();
-      } catch {}
+      finishActiveRecording();
     }
   });
 
