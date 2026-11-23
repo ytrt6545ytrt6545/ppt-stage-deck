@@ -127,6 +127,15 @@
                 </div>
                 <img id="pgmPreviewImg" class="slide-preview-img" src="" alt="播出預覽" />
                 <video id="pgmVideoPlayer" class="slide-preview-img" preload="none" style="display:none; object-fit:contain; background:#000;" playsinline muted></video>
+                <div id="pgmAmrtfOverlay" class="amrtf-monitor-overlay" style="display:none;">
+                  <div class="amrtf-overlay-badge">📖 大慈恩手抄稿 · ON AIR</div>
+                  <div id="pgmAmrtfLessonText" class="amrtf-overlay-lesson">大慈恩手抄稿 (AMRTF)</div>
+                  <div id="pgmAmrtfTimeText" class="amrtf-overlay-time">00:00 / 00:00</div>
+                  <div id="pgmAmrtfSubtitleText" class="amrtf-overlay-subtitle">空白鍵：播放/暫停 ｜ 左右方向鍵：快退/快進 5 秒</div>
+                </div>
+                <div id="pgmTextStage" class="text-stage-viewport" style="display:none;">
+                  <div id="pgmTextCanvas" class="text-stage-canvas"></div>
+                </div>
                 <div id="pgmNextPip" class="next-slide-pip" title="下一頁預覽">
                   <span class="next-slide-pip-label">下一頁</span>
                   <img id="pgmNextPreviewImg" class="slide-preview-img" src="" alt="下一頁預覽" />
@@ -139,6 +148,17 @@
               </div>
               <div id="pgmVideoNavRow" class="nav-btn-row" style="display:none;">
                 <button id="btnPgmStopVideo" type="button" class="btn btn-giant" style="background:#ef4444; border-color:#ef4444; flex:1;">停止影片並切回簡報</button>
+              </div>
+              <div id="pgmAmrtfNavRow" class="nav-btn-row" style="display:none;">
+                <button id="btnPgmAmrtfRewind" type="button" class="btn-outline btn-giant" style="flex:1;">⏪ -5秒</button>
+                <button id="btnPgmAmrtfPlayPause" type="button" class="btn btn-giant" style="flex:1.4; background:#d97706; border-color:#d97706;">▶ 播放 / 暫停</button>
+                <button id="btnPgmAmrtfForward" type="button" class="btn-outline btn-giant" style="flex:1;">⏩ +5秒</button>
+              </div>
+              <div id="pgmTextAudioNavRow" class="nav-btn-row" style="display:none;">
+                <button id="btnPgmTextPrev" type="button" class="btn-outline btn-giant" style="flex:1;">◀ 上一句</button>
+                <button id="btnPgmTextPlayPause" type="button" class="btn btn-giant" style="flex:1.4; background:#0284c7; border-color:#0284c7;">▶ 播放音檔</button>
+                <button id="btnPgmTextNext" type="button" class="btn-outline btn-giant" style="flex:1;">下一句 ▶</button>
+                <button id="btnPgmTextModeToggle" type="button" class="btn-outline btn-sm" style="flex:0 0 auto; padding:0 10px; font-weight:700;" title="一鍵切換整頁高亮 / 單句聚焦">🖥️ 單句</button>
               </div>
             </div>
 
@@ -167,6 +187,15 @@
                 </div>
                 <img id="pvwPreviewImg" class="slide-preview-img" src="" alt="預覽" />
                 <video id="pvwVideoPlayer" class="slide-preview-img" preload="none" style="display:none; width:100%; height:100%; object-fit:contain; background:#000;" playsinline muted></video>
+                <div id="pvwAmrtfOverlay" class="amrtf-monitor-overlay is-pvw" style="display:none;">
+                  <div class="amrtf-overlay-badge is-pvw">📖 大慈恩手抄稿 · 預覽待命</div>
+                  <div id="pvwAmrtfLessonText" class="amrtf-overlay-lesson">大慈恩手抄稿 (AMRTF)</div>
+                  <div id="pvwAmrtfTimeText" class="amrtf-overlay-time">00:00 / 00:00</div>
+                  <div id="pvwAmrtfStatusText" class="amrtf-overlay-subtitle">按下中央 CUT 切換即可無縫推上大螢幕</div>
+                </div>
+                <div id="pvwTextStage" class="text-stage-viewport" style="display:none;">
+                  <div id="pvwTextCanvas" class="text-stage-canvas"></div>
+                </div>
                 <div id="pvwNextPip" class="next-slide-pip" title="預備下一頁">
                   <span class="next-slide-pip-label">下一頁</span>
                   <img id="pvwNextPreviewImg" class="slide-preview-img" src="" alt="預備下一頁預覽" />
@@ -215,10 +244,30 @@
             </div>
             <!-- 頂部極簡分頁導航列 ＋ 右側防呆常駐影音迷你控制膠囊 -->
             <div id="dockTabBar" class="dock-tab-bar">
-              <div class="dock-tabs" role="tablist">
-                <button id="dockTabBtnPlayer" type="button" class="dock-tab-btn active" data-dock-tab="player" role="tab">🎬 影音播控器</button>
-                <button id="dockTabBtnPpt" type="button" class="dock-tab-btn" data-dock-tab="ppt" role="tab">📑 PPT 快選與修改</button>
-                <button id="dockTabBtnNotice" type="button" class="dock-tab-btn" data-dock-tab="notice" role="tab">📢 臨時字卡 / 回收桶</button>
+              <div class="dock-tabs-group">
+                <div id="dockTabsList" class="dock-tabs" role="tablist">
+                  <button id="dockTabBtnPlayer" type="button" class="dock-tab-btn active" data-dock-tab="player" role="tab">
+                    <span class="dock-tab-label">🎬 影音播控器</span>
+                    <span class="dock-tab-close" data-close-dock-tab="player" role="button" tabindex="0" title="隱藏影音播控器" aria-label="隱藏影音播控器">×</span>
+                  </button>
+                  <button id="dockTabBtnPpt" type="button" class="dock-tab-btn" data-dock-tab="ppt" role="tab">
+                    <span class="dock-tab-label">📑 PPT 快選與修改</span>
+                    <span class="dock-tab-close" data-close-dock-tab="ppt" role="button" tabindex="0" title="隱藏 PPT 快選與修改" aria-label="隱藏 PPT 快選與修改">×</span>
+                  </button>
+                  <button id="dockTabBtnNotice" type="button" class="dock-tab-btn" data-dock-tab="notice" role="tab" style="display:none;">
+                    <span class="dock-tab-label">📢 臨時字卡 / 回收桶</span>
+                    <span class="dock-tab-close" data-close-dock-tab="notice" role="button" tabindex="0" title="隱藏臨時字卡 / 回收桶" aria-label="隱藏臨時字卡 / 回收桶">×</span>
+                  </button>
+                  <button id="dockTabBtnAmrtf" type="button" class="dock-tab-btn" data-dock-tab="amrtf" role="tab" style="display:none;">
+                    <span class="dock-tab-label">📖 大慈恩手抄稿</span>
+                    <span class="dock-tab-close" data-close-dock-tab="amrtf" role="button" tabindex="0" title="隱藏大慈恩手抄稿" aria-label="隱藏大慈恩手抄稿">×</span>
+                  </button>
+                  <button id="dockTabBtnText" type="button" class="dock-tab-btn" data-dock-tab="text" role="tab" style="display:none;">
+                    <span class="dock-tab-label">📝 文字速投</span>
+                    <span class="dock-tab-close" data-close-dock-tab="text" role="button" tabindex="0" title="隱藏文字速投" aria-label="隱藏文字速投">×</span>
+                  </button>
+                </div>
+                <button id="btnDockTabAdd" type="button" class="dock-tab-add-btn" title="按需開啟或管理分頁" aria-haspopup="menu" aria-expanded="false">＋</button>
               </div>
               <div id="dockMiniTransportPill" class="dock-mini-transport-pill" style="display:none;">
                 <span id="dockMiniTransportLabel" class="dock-mini-label">🎵 播放中</span>
@@ -321,6 +370,125 @@
                     <div style="display:flex; align-items:center; gap:6px;">
                       <span id="removedFlowCountLabel" style="font-size:11px; color:#64748b;">已隱藏流程: 0 項</span>
                       <button id="btnRestoreRemovedFlow" type="button" class="btn-outline btn-sm" title="將所有從左欄點 ✕ 移出的流程重新找回">♻️ 恢復已隱藏流程</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 分頁 4：📖 大慈恩手抄稿 (AMRTF-Desk · 方案 A 鬆耦合訊號源) -->
+            <div id="dockPaneAmrtf" class="dock-pane" data-dock-pane="amrtf" style="display:none;">
+              <div class="amrtf-dock-workspace">
+                <div class="amrtf-dock-toolbar">
+                  <div style="display:flex; align-items:center; gap:8px; min-width:0;">
+                    <span id="amrtfDockStatusBadge" class="badge" style="background:#475569; color:#f8fafc;">⚪ 未連線 (Port 9998)</span>
+                    <span id="amrtfDockLessonInfo" class="amrtf-dock-lesson-info">尚未偵測到 AMRTF-Desk 執行中</span>
+                  </div>
+                  <div style="display:flex; align-items:center; gap:6px; flex-shrink:0;">
+                    <button id="btnDockAmrtfLaunch" type="button" class="btn btn-sm" style="background:#d97706; border-color:#d97706;">🚀 啟動大慈恩</button>
+                    <button id="btnDockAmrtfPvw" type="button" class="btn-outline btn-sm">🟢 送預覽</button>
+                    <button id="btnDockAmrtfPgm" type="button" class="btn btn-sm" style="background:#ef4444; border-color:#ef4444;">🔴 直接播出</button>
+                    <button id="btnDockAmrtfExternal" type="button" class="btn-outline btn-sm" title="在新視窗開啟完整 AMRTF-Desk 主控台">↗ 獨立開窗</button>
+                  </div>
+                </div>
+                <div id="amrtfDockOfflineBox" class="amrtf-offline-box">
+                  <div style="font-size:13px; font-weight:700; color:#334155;">📖 大慈恩手抄稿 (AMRTF-Desk) 尚未啟動</div>
+                  <div style="font-size:12px; color:#64748b;">採用鬆耦合橋接架構（零複製程式碼，獨立服務 Port 9998）。啟動後即可在此直接操作手抄稿，並支援 CUT 切換、聲音互鎖與鍵盤接管。</div>
+                </div>
+                <iframe id="amrtfDeskIframe" class="amrtf-desk-iframe" title="大慈恩手抄稿操作艙" style="display:none;"></iframe>
+              </div>
+            </div>
+
+            <!-- 分頁 5：📝 文字速投 (Vox 閱讀排版 ＋ 音檔逐句提詞 ＋ 內建錄音) -->
+            <div id="dockPaneText" class="dock-pane" data-dock-pane="text" style="display:none;">
+              <div class="text-dock-workspace">
+                <!-- 左欄：文字貼入 ＋ 音檔綁定 ＋ 內建麥克風錄音 -->
+                <div class="text-dock-left">
+                  <div class="text-dock-top-row">
+                    <input id="textDeckTitleInput" type="text" class="ppt-quick-input" style="flex:1; min-width:110px;" placeholder="文字卡標題（留空自動取首行）" />
+                    <select id="textSplitModeSelect" class="ppt-shape-select" style="width:104px; flex-shrink:0;" title="切換斷句方式">
+                      <option value="punctuation">標點斷句</option>
+                      <option value="newline">換行斷句</option>
+                    </select>
+                    <button id="btnSaveTextDeck" type="button" class="btn btn-sm" style="background:#0ea5e9; border-color:#0ea5e9;" title="儲存文字卡並加入左側現場流程隊列（退出系統不刪除）">➕ 加入流程</button>
+                    <button id="btnClearTextDeck" type="button" class="btn-outline btn-sm" title="清空目前編輯內容">清空</button>
+                  </div>
+                  <textarea id="textDeckContentInput" class="text-dock-textarea" placeholder="直接貼入文字（經文、講稿、公告、歌詞）&#10;調整右側字級與版寬時，上方 PVW 預覽會 1:1 即時自動分頁，按 CUT 即可推上 PGM！"></textarea>
+                  <div class="text-dock-audio-bar">
+                    <div class="text-dock-audio-row">
+                      <select id="textAudioBindSelect" class="ppt-shape-select" style="flex:1; min-width:120px;" title="綁定音檔或錄音至本文字卡">
+                        <option value="">🔇 無音檔（單純整頁自動分頁）</option>
+                      </select>
+                      <input type="file" id="textAudioFileInput" accept=".mp3,.wav,.m4a,.aac,.ogg,.flac,.webm" style="display:none;" />
+                      <button id="btnPickTextAudio" type="button" class="btn-outline btn-sm" title="挑選本機音檔並綁定">📂 音檔</button>
+                      <input type="file" id="textSubtitleFileInput" accept=".srt,.lrc,.txt" style="display:none;" />
+                      <button id="btnImportTextSubtitle" type="button" class="btn-outline btn-sm" title="匯入 .srt 或 .lrc 時間軸">⏱️ SRT/LRC</button>
+                    </div>
+                    <div class="text-dock-rec-row">
+                      <select id="textMicSelect" class="ppt-shape-select" style="flex:1; min-width:120px;" title="選擇錄音麥克風裝置">
+                        <option value="">🎙️ 預設麥克風</option>
+                      </select>
+                      <button id="btnRefreshTextMics" type="button" class="btn-outline btn-sm" title="重新偵測麥克風並讀取真實裝置名稱">🔄</button>
+                      <button id="btnTextRecordToggle" type="button" class="btn btn-sm btn-rec-idle" title="開始/停止錄音 (.webm 存進素材列，退出不刪除)">🎙️ 開始錄音</button>
+                      <button id="btnTextMarkCue" type="button" class="btn-outline btn-sm" style="display:none; border-color:#f59e0b; color:#b45309; font-weight:800;" title="記錄下一句出現秒數">📍 打點下一句</button>
+                      <div id="textRecordMeterWrap" class="text-rec-meter-wrap" style="display:none;" title="麥克風即時收音音量">
+                        <div id="textRecordMeterFill" class="text-rec-meter-fill"></div>
+                      </div>
+                      <span id="textRecordTimer" class="text-rec-timer" style="display:none;">00:00</span>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- 右欄：Vox 閱讀排版滑桿 ＋ 有音檔逐句提詞與打點清單 -->
+                <div class="text-dock-right">
+                  <div class="text-controls-grid">
+                    <label class="text-slider-field">
+                      <span>字級 <strong id="textFontSizeVal">56px</strong></span>
+                      <input id="textFontSizeSlider" type="range" min="28" max="110" step="2" value="56" />
+                    </label>
+                    <label class="text-slider-field">
+                      <span>版寬 <strong id="textWidthVal">84%</strong></span>
+                      <input id="textWidthSlider" type="range" min="50" max="96" step="2" value="84" />
+                    </label>
+                    <label class="text-slider-field">
+                      <span>行距 <strong id="textLineHeightVal">1.55</strong></span>
+                      <input id="textLineHeightSlider" type="range" min="1.2" max="2.1" step="0.05" value="1.55" />
+                    </label>
+                    <div class="text-select-row">
+                      <select id="textThemeSelect" class="ppt-shape-select" title="配色主題">
+                        <option value="dark">深黑高對比</option>
+                        <option value="warm">暖黃護眼</option>
+                        <option value="paper">宣紙白底</option>
+                        <option value="kv-overlay">疊加主視覺</option>
+                      </select>
+                      <select id="textAlignSelect" class="ppt-shape-select" style="width:74px; flex-shrink:0;" title="文字對齊">
+                        <option value="left">靠左</option>
+                        <option value="center">置中</option>
+                      </select>
+                      <select id="textDisplayModeSelect" class="ppt-shape-select" style="width:94px; flex-shrink:0;" title="有音檔時可切換整頁高亮或單句聚焦" disabled>
+                        <option value="page">整頁高亮</option>
+                        <option value="focus">單句聚焦</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <!-- 有綁定音檔時顯示：試聽補打點 ＋ 句子時間軸清單 -->
+                  <div id="textAudioCuePanel" class="text-cue-panel" style="display:none;">
+                    <div class="text-cue-toolbar">
+                      <audio id="textDockCueAudio" controls preload="none" class="text-dock-cue-audio"></audio>
+                      <button id="btnTextRenameAudio" type="button" class="btn-outline btn-sm" style="display:none;" title="重新命名此錄音檔">✏️</button>
+                      <a id="btnTextDownloadAudio" class="btn-outline btn-sm" style="display:none; text-decoration:none; align-items:center;" download title="下載匯出此音檔">⬇️</a>
+                      <button id="btnTextReCueToggle" type="button" class="btn-outline btn-sm" title="播音同時逐句打點">📍 補打點</button>
+                      <button id="btnTextClearCues" type="button" class="btn-outline btn-sm" title="清除所有秒數打點">🧹</button>
+                    </div>
+                    <div id="textSentenceList" class="text-sentence-list"></div>
+                  </div>
+
+                  <div class="text-dock-footer">
+                    <span id="textLayoutSummaryBadge" class="badge" style="background:#e2e8f0; color:#334155;">1 頁 · 0 句</span>
+                    <div style="display:flex; align-items:center; gap:6px;">
+                      <button id="btnSendTextPvw" type="button" class="btn-outline btn-sm">🟢 送至預覽 (PVW)</button>
+                      <button id="btnSendTextPgm" type="button" class="btn btn-sm" style="background:#ef4444; border-color:#ef4444;">🔴 直接播出 (PGM)</button>
                     </div>
                   </div>
                 </div>
@@ -484,6 +652,9 @@
       </div>
     </div>
   </div>
+
+  <!-- 🎛️ 分頁按需開啟 Popover 選單 (掛載於 body 頂層避免被工作塢 overflow 裁切) -->
+  <div id="dockTabAddMenu" class="dock-tab-add-menu" role="menu" style="display:none;"></div>
 
   <script type="module" src="/app.js"></script>
 </body>

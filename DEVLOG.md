@@ -1,5 +1,43 @@
 # PPT Stage Deck - 開發與踩坑日誌 (DEVLOG)
 
+## [v1.0.42] - 2026-11-23 (長官指令大落地 · 「文字速投 ＋ 內建錄音」完整收尾：麥克風真實名稱簽章刷新 ＋ 即時音量條 VU Meter ＋ 錄音改名與一鍵下載 ＋ 47/47 全綠封版)
+### 需求與實裝落地
+1. **【長官指令】「請開始製作 1. 修正麥克風真實名稱刷新 2. 補完錄音體驗（音量監測條、改名與匯出下載） 3. 全套 `npm test` 驗收、DEVLOG 與 Commit 封版」**：
+   - **修正麥克風真實名稱刷新 ([app.js](file:///d:/AI-made/projects/ppt-stage-deck/public/app.js)、[index.html](file:///d:/AI-made/projects/ppt-stage-deck/public/index.html))**：
+     - 根治先前以 `audioInputs.length` 快取導致授權後仍卡在「麥克風裝置 #1」的盲點：改以 `deviceId|label` 完整簽章比對（`lastEnumeratedMicsSignature`），取得麥克風權限後立即重繪真實硬體名稱；
+     - 下拉選單旁新增【🔄】麥克風重整按鈕（`#btnRefreshTextMics`），可瞬時取權並立即釋放音軌以解鎖真實裝置清單，且聚焦選單時若已授權亦自動重整。
+   - **錄音即時音量監測條 VU Meter ([app.js](file:///d:/AI-made/projects/ppt-stage-deck/public/app.js)、[styles.css](file:///d:/AI-made/projects/ppt-stage-deck/public/styles.css))**：
+     - 錄音期間以 Web Audio API（`AudioContext` + `AnalyserNode`）驅動即時音量條（`#textRecordMeterWrap` / `#textRecordMeterFill`），隨收音 RMS 動態變色（綠 ➔ 黃 ➔ 紅防爆音），停止錄音時完整釋放 `requestAnimationFrame`、`AnalyserNode` 與 `AudioContext`。
+   - **錄音檔重新命名與一鍵下載匯出 ([media-pool-manager.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/media-pool-manager.mjs)、[server.mjs](file:///d:/AI-made/projects/ppt-stage-deck/server.mjs)、[app.js](file:///d:/AI-made/projects/ppt-stage-deck/public/app.js))**：
+     - 於 0-DOM 深模組新增 `renameRecordingAsset()` 與後端 `POST /api/recordings/rename`：安全淨化檔名、防路徑穿越與防重名覆寫，改名後自動同步更新所有綁定該錄音之文字卡 JSON（`audioId`/`audioUrl`/`audioFileName`/`audioTitle`）；
+     - 提詞試聽工具列新增【✏️ 改名】與【⬇️ 下載】按鈕，一鍵匯出 `.webm` 錄音檔。
+   - **整合既有工作區「分頁 5：📝 文字速投 ＋ 邊錄邊打點 ＋ 錄音退出不刪除 ＋ 分頁按需顯隱 ＋ Port 自動順延」全面封版**；並修正 `[AMRTF-3]` 測試隔離（傳入獨立空 `keyVisualDir`），消除現場主視覺檔案干擾冷啟動空槽斷言。
+2. **測試鎖定與驗收**：
+   - 於 [text-deck.test.mjs](file:///d:/AI-made/projects/ppt-stage-deck/test/text-deck.test.mjs) 新增 `[TextDeck-5]`（錄音改名同步更新綁定文字卡與防重名測試）與 `[TextDeck-6]`（前端麥克風簽章刷新、音量條、改名與下載硬鎖審查）；
+   - 專案標準指令 `npm test`：**47/47 測試 100% 全數通過（Exit Code 0）**！
+
+
+## [v1.0.41] - 2026-11-22 (長官指令大落地 · 方案 A 鬆耦合掛載「大慈恩手抄稿 AMRTF-Desk」訊號源 ＋ 聲音互鎖自動暫停 ＋ PGM 鍵盤接管 ＋ 33/33 全綠)
+### 需求與實裝落地
+1. **【長官指令】「方案 A（鬆耦合訊號源掛載、不複製程式碼）、1. 聲音互鎖、2. 當 PGM 切到手抄稿時空白鍵／方向鍵自動接管為手抄稿的播放／暫停、快轉 ±5 秒 —— 請開始製作」**：
+   - **0-DOM 無頭橋接深模組 ([amrtf-bridge.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/amrtf-bridge.mjs))**：
+     - 零複製 `amrtf-desk` 程式碼，透過本機 WebSocket（`ws://127.0.0.1:9998`）與隔壁 `projects/amrtf-desk` 獨立進程通訊，具備自動自癒重連、狀態即時同步（講次、時間碼、播放狀態、提詞字幕）與一鍵背景喚起（`POST /api/amrtf/launch`）。
+   - **狀態機雙向 `CUT_SWAP` 與互斥鐵律 ([deck-state-machine.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/deck-state-machine.mjs))**：
+     - 新增 `SYNC_AMRTF_STATE`、`LOAD_AMRTF_PVW`、`PLAY_AMRTF_PGM` 與 `outputMode = 'amrtf'`；支援 PPT/影片 ⇄ 大慈恩手抄稿 `CUT_SWAP` 雙向無縫互換與 PGM/PVW 互斥防禦。
+   - **聲音互鎖硬鎖 ([server.mjs](file:///d:/AI-made/projects/ppt-stage-deck/server.mjs))**：
+     - 只要 PGM 從 `amrtf` 切離至任何其他模式（`CUT_SWAP`、播影片、切 PPT、黑屏、主視覺、停止），自動向 `amrtf-desk` 送出 `pause`（`reason: 'audio_interlock'`），徹底杜絕現場聲音打架。
+   - **第二螢幕 Win32 Z-Order 統籌 ([ppt-com-worker.ps1](file:///d:/AI-made/projects/ppt-stage-deck/scripts/ppt-com-worker.ps1))**：
+     - 新增 `ShowAmrtfOnTargetScreen` 與 `HideAmrtfWindow`（100% 7-Bit ASCII Safe Unicode escape），`amrtf` 模式時隱藏 PPT 並將大慈恩放映視窗置頂於第二螢幕（`SWP_NOACTIVATE` 不搶主控台焦點）；切離時自動隱藏不穿幫。
+   - **主控台與鍵盤接管 ([index.html](file:///d:/AI-made/projects/ppt-stage-deck/public/index.html)、[app.js](file:///d:/AI-made/projects/ppt-stage-deck/public/app.js)、[stage.html](file:///d:/AI-made/projects/ppt-stage-deck/public/stage.html))**：
+     - 左側現場流程隊列常駐「📖 大慈恩手抄稿 (AMRTF)」訊號卡（含狀態燈、啟動、預覽、直接播出）；
+     - 底部多功能工作塢新增第 4 分頁「📖 大慈恩手抄稿」，已連線時內嵌 `http://127.0.0.1:9998/desk` 免切視窗操作；
+     - 當 `outputMode === 'amrtf'` 時，主控台與放映艙之 **空白鍵** 自動路由為 `toggle_play`、**左/右方向鍵** 自動路由為 `rewind_5s` / `forward_5s`；切回 PPT 時恢復原 PPT 翻頁。
+2. **測試鎖定與驗收**：
+   - 新增 [amrtf-bridge.test.mjs](file:///d:/AI-made/projects/ppt-stage-deck/test/amrtf-bridge.test.mjs)（`[AMRTF-1]` 狀態機互換與互斥、`[AMRTF-2]` 真實 WebSocket 橋接＋聲音互鎖＋指令轉發）；
+   - 補強 [e2e-live-reality.test.mjs](file:///d:/AI-made/projects/ppt-stage-deck/test/e2e-live-reality.test.mjs) 動畫快照等待條件消除樂觀廣播競態；
+   - 專案標準指令 `npm test`：**33/33 測試 100% 全數通過（Exit Code 0）**！
+
+
 ## [v1.0.40] - 2026-11-14 (長官指令大落地 · 全面支援 `.pptm` 與 `.ppsm` 啟用巨集簡報檔匯入與預覽掃描 ＋ 26/26 全綠)
 ### 需求與實裝落地
 1. **【長官指令】「無法匯入PPTM檔案 幫我查查 —— 開始製作」**：

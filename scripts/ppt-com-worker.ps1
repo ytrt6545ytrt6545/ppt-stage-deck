@@ -111,6 +111,46 @@ public class PptWin32 {
         }, IntPtr.Zero);
     }
 
+    private static bool IsAmrtfScreenWindow(string title) {
+        if (String.IsNullOrEmpty(title)) return false;
+        if (title.IndexOf("\u64ad\u63a7\u8259", StringComparison.OrdinalIgnoreCase) >= 0 ||
+            title.IndexOf("\u64cd\u4f5c\u8259", StringComparison.OrdinalIgnoreCase) >= 0 ||
+            title.IndexOf("PPT \u73fe\u5834\u5c0e\u64ad", StringComparison.OrdinalIgnoreCase) >= 0 ||
+            title.IndexOf("Stage Display", StringComparison.OrdinalIgnoreCase) >= 0) {
+            return false;
+        }
+        return title.IndexOf("\u5ee3\u6d77\u660e\u6708", StringComparison.OrdinalIgnoreCase) >= 0 ||
+               title.IndexOf("\u5927\u6148\u6069", StringComparison.OrdinalIgnoreCase) >= 0 ||
+               title.IndexOf("clear-moonlight-great-ocean", StringComparison.OrdinalIgnoreCase) >= 0 ||
+               title.IndexOf("amrtf.org", StringComparison.OrdinalIgnoreCase) >= 0;
+    }
+
+    public static void ShowAmrtfOnTargetScreen(int x, int y, int w, int h) {
+        EnumWindows(delegate (IntPtr hwnd, IntPtr l) {
+            StringBuilder tb = new StringBuilder(512);
+            GetWindowText(hwnd, tb, 512);
+            if (IsAmrtfScreenWindow(tb.ToString())) {
+                ShowWindow(hwnd, 8);
+                SetWindowPos(hwnd, HWND_NOTOPMOST, x, y, w, h, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+                SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+            }
+            return true;
+        }, IntPtr.Zero);
+    }
+
+    public static void HideAmrtfWindow() {
+        EnumWindows(delegate (IntPtr hwnd, IntPtr l) {
+            StringBuilder tb = new StringBuilder(512);
+            GetWindowText(hwnd, tb, 512);
+            if (IsAmrtfScreenWindow(tb.ToString())) {
+                SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                ShowWindow(hwnd, 0);
+            }
+            return true;
+        }, IntPtr.Zero);
+    }
+
     public const uint SWP_NOSIZE = 0x0001;
     public const uint SWP_NOMOVE = 0x0002;
     public const uint SWP_NOACTIVATE = 0x0010;
@@ -422,6 +462,24 @@ function Ensure-SlideShowWindow($entry, [bool]$isBackground = $false) {
 function Sync-WindowZOrder {
     $pgmId = $script:slots.pgm
     $pvwId = $script:slots.pvw
+
+    if ($script:stageMode -eq "amrtf") {
+        foreach ($k in $script:openDecks.Keys) {
+            $h = $script:openDecks[$k].hwnd
+            if ($h -ne [IntPtr]::Zero) {
+                [PptWin32]::SetWindowPos($h, [PptWin32]::HWND_NOTOPMOST, 0, 0, 0, 0, ([PptWin32]::SWP_NOMOVE -bor [PptWin32]::SWP_NOSIZE -bor [PptWin32]::SWP_NOACTIVATE)) | Out-Null
+                [PptWin32]::SetWindowPos($h, [PptWin32]::HWND_BOTTOM, 0, 0, 0, 0, ([PptWin32]::SWP_NOMOVE -bor [PptWin32]::SWP_NOSIZE -bor [PptWin32]::SWP_NOACTIVATE)) | Out-Null
+                [PptWin32]::ShowWindow($h, 0) | Out-Null
+            }
+        }
+        [PptWin32]::HideAllSlideShows()
+        $scr = Get-TargetScreen
+        $b = $scr.Bounds
+        [PptWin32]::ShowAmrtfOnTargetScreen($b.X, $b.Y, $b.Width, $b.Height)
+        return
+    }
+
+    [PptWin32]::HideAmrtfWindow()
 
     if ($script:stageMode -ne "ppt" -and $script:stageMode -ne "black") {
         foreach ($k in $script:openDecks.Keys) {

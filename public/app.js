@@ -3,6 +3,28 @@
 // 對標 Physical UI/Logic Decoupling Law
 // ============================================================================
 
+import {
+  ALL_DOCK_TAB_IDS,
+  DOCK_TABS_STORAGE_KEY,
+  createDockTabState,
+  hideDockTab,
+  showDockTab,
+  selectDockTab,
+  restoreDefaultDockTabs,
+  showAllDockTabs,
+  getDockTabMeta
+} from '/core/dock-tabs-logic.mjs';
+
+import {
+  CANVAS_BASE_WIDTH,
+  CANVAS_BASE_HEIGHT,
+  TEXT_THEMES,
+  DEFAULT_TEXT_DECK_CONFIG,
+  paginateTextDeck,
+  parseSrtOrLrc,
+  normalizeTextDeckPayload
+} from '/core/text-deck-logic.mjs';
+
 let currentState = null;
 let ws = null;
 let lanUrl = window.location.origin;
@@ -79,6 +101,30 @@ export async function dispatchAction(action, payload = {}) {
     return data;
   } catch (err) {
     console.error('[StageDeck] Action failed:', err);
+    return null;
+  }
+}
+
+export async function sendAmrtfCommand(command, params = {}) {
+  try {
+    const res = await fetch('/api/amrtf/command', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ command, params })
+    });
+    return await res.json();
+  } catch (err) {
+    console.error('[StageDeck] AMRTF command failed:', err);
+    return null;
+  }
+}
+
+export async function launchAmrtfDesk() {
+  try {
+    const res = await fetch('/api/amrtf/launch', { method: 'POST' });
+    return await res.json();
+  } catch (err) {
+    console.error('[StageDeck] Launch AMRTF failed:', err);
     return null;
   }
 }
@@ -193,11 +239,12 @@ function renderScheduleQueue(state) {
   if (!queueEl) return;
   queueEl.innerHTML = '';
 
-  // 萬能佇列：收納 PPT、影片、圖片、音檔
+  // 萬能佇列：收納 PPT、影片、圖片、音檔、文字速投卡
   const pptPool = state.pptPool || [];
   const videoPool = state.videoPool || [];
   const imagePool = state.imagePool || [];
   const audioPool = state.audioPool || [];
+  const textPool = state.textPool || [];
   let combined = [];
 
   pptPool.forEach((p) => combined.push({
@@ -238,17 +285,49 @@ function renderScheduleQueue(state) {
     id: a.id,
     flowKey: `audio:${a.id}`,
     title: a.title || a.fileName,
-    meta: `純音訊檔 · ${a.sizeMB} MB`,
-    badge: '🎵 音訊',
-    badgeColor: 'background:#f3e8ff; color:#7e22ce;',
+    meta: a.isRecording ? `永久錄音檔 · ${a.sizeMB} MB` : `純音訊檔 · ${a.sizeMB} MB`,
+    badge: a.isRecording ? '🎙️ 錄音' : '🎵 音訊',
+    badgeColor: a.isRecording ? 'background:#ffe4e6; color:#be123c;' : 'background:#f3e8ff; color:#7e22ce;',
+    deletable: true,
     raw: a
   }));
 
-  // 0. 若後端所有素材池皆已清空（例如前次正常退出已全數清除），自動重置隱藏清單與排序快取
+  textPool.forEach((t) => combined.push({
+    type: 'text',
+    id: t.id,
+    flowKey: `text:${t.id}`,
+    title: t.title || '未命名文字卡',
+    meta: t.hasAudio
+      ? `文字卡 + 音檔 · ${t.totalPages || 1} 頁 / ${t.totalSentences || 0} 句`
+      : `文字速投 · ${t.totalPages || 1} 頁 (${t.fontSize || 56}px)`,
+    badge: t.hasAudio ? '📝 文字+音' : '📝 文字',
+    badgeColor: 'background:#e0e7ff; color:#3730a3;',
+    deletable: true,
+    raw: t
+  }));
+
+  // 0. 若後端所有檔案素材池皆已清空（例如前次正常退出已全數清除），自動重置隱藏清單與排序快取
   if (combined.length === 0) {
     saveRemovedFlowKeys([]);
     saveFlowOrderKeys([]);
   }
+
+  // 常駐外部訊號源：📖 大慈恩手抄稿 (AMRTF-Desk · Port 9998 鬆耦合掛載)
+  const amrtfState = state.amrtf || {};
+  const amrtfConnected = Boolean(amrtfState.connected);
+  const amrtfLessonLabel = amrtfState.lessonNumber ? `第 ${amrtfState.lessonNumber} 講` : '手抄稿研討系統';
+  combined.push({
+    type: 'amrtf',
+    id: 'amrtf-desk',
+    flowKey: 'amrtf:amrtf-desk',
+    title: amrtfState.lessonNumber ? `大慈恩手抄稿 · 第 ${amrtfState.lessonNumber} 講` : '大慈恩手抄稿 (AMRTF)',
+    meta: amrtfConnected
+      ? `🟢 已連線 (Port 9998) · ${amrtfState.isPlaying ? '播放中' : '已暫停'} ${amrtfState.currentTimeStr || '00:00'}`
+      : `⚪ 未啟動 · 獨立服務 Port 9998 (${amrtfLessonLabel})`,
+    badge: '📖 大慈恩',
+    badgeColor: amrtfConnected ? 'background:#fef3c7; color:#b45309;' : 'background:#f1f5f9; color:#475569;',
+    raw: amrtfState
+  });
 
   // 1. 過濾已被移出的項目
   const removedKeys = new Set(getRemovedFlowKeys());
@@ -323,10 +402,19 @@ function renderScheduleQueue(state) {
       <div class="pool-item-row-bottom">
         <div class="pool-item-meta">${item.meta}</div>
         <div class="pool-item-actions">
+          ${item.type === 'amrtf' && !item.raw?.connected ? `
+            <button type="button" class="btn btn-sm btn-launch-amrtf" style="background:#d97706; border-color:#d97706;" title="背景喚起 AMRTF-Desk (Port 9998)">🚀 啟動</button>
+          ` : ''}
           ${item.type === 'audio' ? `
             <button type="button" class="btn btn-sm btn-pure-play-audio ${isPurePlayingThis ? 'is-playing' : ''}" data-id="${item.id}" title="不排進 PGM/PVW，直接背景放音">
               ${isPurePlayingThis ? '⏸ 停止' : '🔊 放音'}
             </button>
+          ` : ''}
+          ${item.type === 'text' ? `
+            <button type="button" class="btn-outline btn-sm btn-edit-text-deck" data-id="${item.id}" title="載入回下方文字速投工作塢編輯">✏️ 編輯</button>
+          ` : ''}
+          ${item.deletable ? `
+            <button type="button" class="btn-outline btn-sm btn-delete-asset-perm" data-id="${item.id}" data-type="${item.type}" data-file-name="${item.raw?.fileName || ''}" data-is-recording="${item.raw?.isRecording ? '1' : '0'}" data-title="${(item.title || '').replace(/"/g, '&quot;')}" title="從硬碟永久刪除此素材檔案">🗑️ 刪除</button>
           ` : ''}
           <button type="button" class="btn-outline btn-sm btn-load-pvw-universal" data-id="${item.id}" data-type="${item.type}" title="送至預覽 (PVW)">預覽</button>
           <button type="button" class="btn btn-sm btn-load-pgm-universal" data-id="${item.id}" data-type="${item.type}" style="background:#ef4444; border-color:#ef4444;" title="直接播出 (PGM)">🔴 播出</button>
@@ -561,6 +649,11 @@ export function renderState(state) {
     outputModeBadge.className = 'badge badge-pvw';
     btnBlackScreen.classList.remove('active');
     btnBlackScreen.textContent = '黑屏';
+  } else if (state.outputMode === 'text' && state.activeMedia) {
+    outputModeBadge.textContent = `文字速投：${state.activeMedia.title}`;
+    outputModeBadge.className = 'badge badge-live';
+    btnBlackScreen.classList.remove('active');
+    btnBlackScreen.textContent = '黑屏';
   } else if (state.outputMode === 'kv') {
     outputModeBadge.textContent = '主視覺展示中';
     outputModeBadge.className = 'badge badge-pvw';
@@ -617,15 +710,31 @@ export function renderState(state) {
   const isPgmVideo = state.outputMode === 'video' && state.activeVideo;
   const isPgmImage = state.outputMode === 'image' && state.activeMedia;
   const isPgmAudio = state.outputMode === 'audio' && state.activeMedia;
-  const isPgmEmpty = !isPgmVideo && !isPgmImage && !isPgmAudio && (!pgm.deckId || pgm.type === 'empty');
+  const isPgmAmrtf = state.outputMode === 'amrtf' && state.activeMedia && state.activeMedia.type === 'amrtf';
+  const isPgmText = state.outputMode === 'text' && state.activeMedia && state.activeMedia.type === 'text';
+  const isPgmEmpty = !isPgmVideo && !isPgmImage && !isPgmAudio && !isPgmAmrtf && !isPgmText && (!pgm.deckId || pgm.type === 'empty');
 
   const pgmImg = document.getElementById('pgmPreviewImg');
   const pgmNextImg = document.getElementById('pgmNextPreviewImg');
   const pgmVideoPlayer = document.getElementById('pgmVideoPlayer');
+  const pgmAmrtfOverlay = document.getElementById('pgmAmrtfOverlay');
+  const pgmAmrtfNavRow = document.getElementById('pgmAmrtfNavRow');
+  const pgmTextStage = document.getElementById('pgmTextStage');
+  const pgmTextCanvas = document.getElementById('pgmTextCanvas');
+  const pgmTextAudioNavRow = document.getElementById('pgmTextAudioNavRow');
   const pgmNextPip = document.getElementById('pgmNextPip');
   const pgmNavRow = document.getElementById('pgmNavRow');
   const pgmVideoNavRow = document.getElementById('pgmVideoNavRow');
   const pgmEmptyPlaceholder = document.getElementById('pgmEmptyPlaceholder');
+
+  if (!isPgmAmrtf) {
+    if (pgmAmrtfOverlay) pgmAmrtfOverlay.style.display = 'none';
+    if (pgmAmrtfNavRow) pgmAmrtfNavRow.style.display = 'none';
+  }
+  if (!isPgmText) {
+    if (pgmTextStage) pgmTextStage.style.display = 'none';
+    if (pgmTextAudioNavRow) pgmTextAudioNavRow.style.display = 'none';
+  }
 
   if (isPgmEmpty) {
     if (pgmEmptyPlaceholder) {
@@ -755,6 +864,103 @@ export function renderState(state) {
       pgmImg.src = state.keyVisualUrl || '';
       pgmImg.style.display = state.keyVisualUrl ? 'block' : 'none';
     }
+  } else if (isPgmAmrtf) {
+    const amrtf = state.amrtf || {};
+    const titleStr = amrtf.lessonNumber ? `大慈恩手抄稿 · 第 ${amrtf.lessonNumber} 講` : '大慈恩手抄稿 (AMRTF)';
+    document.getElementById('pgmDeckTitle').textContent = titleStr;
+    const pgmPageBadge = document.getElementById('pgmPageBadge');
+    if (pgmPageBadge) {
+      pgmPageBadge.textContent = amrtf.connected ? (amrtf.isPlaying ? '▶ 播音中' : '⏸ 已暫停') : '⚪ 未連線';
+      pgmPageBadge.style.display = 'inline-flex';
+    }
+    if (pgmAnimBadgeEl) {
+      pgmAnimBadgeEl.textContent = '鍵盤已接管';
+      pgmAnimBadgeEl.style.display = 'inline-flex';
+    }
+
+    if (pgmVideoPlayer) {
+      pgmVideoPlayer.pause();
+      pgmVideoPlayer.preload = 'none';
+      pgmVideoPlayer.removeAttribute('src');
+      delete pgmVideoPlayer.dataset.rawUrl;
+      try { pgmVideoPlayer.load(); } catch {}
+      pgmVideoPlayer.style.display = 'none';
+    }
+    if (pgmImg) pgmImg.style.display = 'none';
+    if (pgmNextPip) pgmNextPip.style.display = 'none';
+    if (pgmNavRow) pgmNavRow.style.display = 'none';
+    if (pgmVideoNavRow) pgmVideoNavRow.style.display = 'none';
+
+    if (pgmAmrtfOverlay) pgmAmrtfOverlay.style.display = 'flex';
+    if (pgmAmrtfNavRow) pgmAmrtfNavRow.style.display = 'flex';
+
+    const lessonEl = document.getElementById('pgmAmrtfLessonText');
+    const timeEl = document.getElementById('pgmAmrtfTimeText');
+    const subEl = document.getElementById('pgmAmrtfSubtitleText');
+    const playBtn = document.getElementById('btnPgmAmrtfPlayPause');
+    if (lessonEl) lessonEl.textContent = amrtf.lessonTitle || titleStr;
+    if (timeEl) timeEl.textContent = `${amrtf.currentTimeStr || '00:00'} / ${amrtf.totalTimeStr || '00:00'}`;
+    if (subEl) {
+      subEl.textContent = amrtf.currentSubtitle
+        ? amrtf.currentSubtitle
+        : (amrtf.connected ? '空白鍵：播放/暫停 ｜ 左右方向鍵：快退/快進 5 秒' : '尚未連線至 AMRTF-Desk (Port 9998)，請先啟動大慈恩');
+    }
+    if (playBtn) {
+      playBtn.textContent = amrtf.isPlaying ? '⏸ 暫停 (Space)' : '▶ 播放 (Space)';
+    }
+  } else if (isPgmText) {
+    const td = state.activeMedia;
+    document.getElementById('pgmDeckTitle').textContent = `文字速投：${td.title}`;
+    const pgmPageBadge = document.getElementById('pgmPageBadge');
+    if (pgmPageBadge) {
+      pgmPageBadge.textContent = td.hasAudio
+        ? `第 ${(td.currentSentence || 0) + 1}/${Math.max(1, td.totalSentences || 1)} 句`
+        : `${(td.currentPage || 0) + 1} / ${Math.max(1, td.totalPages || 1)} 頁`;
+      pgmPageBadge.style.display = 'inline-flex';
+    }
+    if (pgmAnimBadgeEl) {
+      if (td.hasAudio) {
+        pgmAnimBadgeEl.textContent = td.isPlaying ? '▶ 播音跟讀中' : '⏸ 音檔待命';
+        pgmAnimBadgeEl.style.display = 'inline-flex';
+      } else {
+        pgmAnimBadgeEl.style.display = 'none';
+      }
+    }
+
+    if (pgmVideoPlayer) {
+      pgmVideoPlayer.pause();
+      pgmVideoPlayer.preload = 'none';
+      pgmVideoPlayer.removeAttribute('src');
+      delete pgmVideoPlayer.dataset.rawUrl;
+      try { pgmVideoPlayer.load(); } catch {}
+      pgmVideoPlayer.style.display = 'none';
+    }
+    if (pgmImg) pgmImg.style.display = 'none';
+    if (pgmNextPip) pgmNextPip.style.display = 'none';
+    if (pgmVideoNavRow) pgmVideoNavRow.style.display = 'none';
+
+    if (pgmTextStage && pgmTextCanvas) {
+      pgmTextStage.style.display = 'flex';
+      renderTextCanvasInto(pgmTextStage, pgmTextCanvas, td, state.keyVisualUrl);
+    }
+
+    if (td.hasAudio) {
+      if (pgmNavRow) pgmNavRow.style.display = 'none';
+      if (pgmTextAudioNavRow) pgmTextAudioNavRow.style.display = 'flex';
+      const playPauseBtn = document.getElementById('btnPgmTextPlayPause');
+      const modeToggleBtn = document.getElementById('btnPgmTextModeToggle');
+      if (playPauseBtn) {
+        playPauseBtn.textContent = td.isPlaying ? '⏸ 暫停音檔' : '▶ 播放音檔';
+        playPauseBtn.style.background = td.isPlaying ? '#d97706' : '#0284c7';
+        playPauseBtn.style.borderColor = td.isPlaying ? '#d97706' : '#0284c7';
+      }
+      if (modeToggleBtn) {
+        modeToggleBtn.textContent = td.displayMode === 'focus' ? '📖 切整頁' : '🖥️ 切單句';
+      }
+    } else {
+      if (pgmTextAudioNavRow) pgmTextAudioNavRow.style.display = 'none';
+      if (pgmNavRow) pgmNavRow.style.display = 'flex';
+    }
   } else if (isPgmEmpty) {
     // 空槽待命 (長官指示：⚪ 空槽待命 (STANDBY) 不用出現，保持標題純淨留白)
     document.getElementById('pgmDeckTitle').textContent = state.outputMode === 'kv' ? '主視覺 (KV) 放映中' : '';
@@ -847,17 +1053,38 @@ export function renderState(state) {
   const pvwImg = document.getElementById('pvwPreviewImg');
   const pvwNextImg = document.getElementById('pvwNextPreviewImg');
   const pvwVideoPlayer = document.getElementById('pvwVideoPlayer');
+  const pvwAmrtfOverlay = document.getElementById('pvwAmrtfOverlay');
+  const pvwTextStage = document.getElementById('pvwTextStage');
+  const pvwTextCanvas = document.getElementById('pvwTextCanvas');
   const pvwVideoControls = document.getElementById('pvwVideoControls');
   const pvwNavRow = document.getElementById('pvwNavRow');
   const pvwNextPip = document.getElementById('pvwNextPip');
   const pvwEmptyPlaceholder = document.getElementById('pvwEmptyPlaceholder');
   const pvwAnimBadgeEl = document.getElementById('pvwAnimBadge');
 
+  if (pvwAmrtfOverlay && (!pvwMedia || pvwMedia.type !== 'amrtf')) {
+    pvwAmrtfOverlay.style.display = 'none';
+  }
+  if (pvwTextStage && (!pvwMedia || pvwMedia.type !== 'text')) {
+    pvwTextStage.style.display = 'none';
+  }
+
   if (pvwMedia) {
     if (pvwEmptyPlaceholder) pvwEmptyPlaceholder.style.display = 'none';
     if (pvwNextPip) pvwNextPip.style.display = 'none';
-    document.getElementById('pvwDeckTitle').textContent = `預覽${pvwMedia.type === 'video' ? '影片' : pvwMedia.type === 'image' ? '圖片' : '音訊'}：${pvwMedia.title}`;
-    document.getElementById('pvwPageBadge').textContent = pvwMedia.type === 'video' ? '影片預覽' : pvwMedia.type === 'image' ? '圖片預覽' : '音訊預覽';
+    const pvwTypeLabel = pvwMedia.type === 'video' ? '影片' : pvwMedia.type === 'image' ? '圖片' : pvwMedia.type === 'amrtf' ? '手抄稿' : pvwMedia.type === 'text' ? '文字速投' : '音訊';
+    document.getElementById('pvwDeckTitle').textContent = pvwMedia.type === 'amrtf' ? pvwMedia.title : `預覽${pvwTypeLabel}：${pvwMedia.title}`;
+    const pvwPageBadge = document.getElementById('pvwPageBadge');
+    if (pvwPageBadge) {
+      if (pvwMedia.type === 'text') {
+        pvwPageBadge.textContent = pvwMedia.hasAudio
+          ? `第 ${(pvwMedia.currentSentence || 0) + 1}/${Math.max(1, pvwMedia.totalSentences || 1)} 句`
+          : `${(pvwMedia.currentPage || 0) + 1} / ${Math.max(1, pvwMedia.totalPages || 1)} 頁`;
+      } else {
+        pvwPageBadge.textContent = `${pvwTypeLabel}預覽`;
+      }
+      pvwPageBadge.style.display = 'inline-flex';
+    }
     if (pvwAnimBadgeEl) {
       pvwAnimBadgeEl.textContent = '絕對靜音';
       pvwAnimBadgeEl.style.display = 'none';
@@ -918,6 +1145,32 @@ export function renderState(state) {
       pvwNavRow.style.display = 'none';
       pvwImg.src = pvwMedia.url;
       pvwImg.style.display = 'block';
+    } else if (pvwMedia.type === 'amrtf') {
+      const amrtf = state.amrtf || {};
+      pvwImg.style.display = 'none';
+      pvwVideoPlayer.style.display = 'none';
+      pvwVideoControls.style.display = 'none';
+      pvwNavRow.style.display = 'none';
+      if (pvwAmrtfOverlay) pvwAmrtfOverlay.style.display = 'flex';
+      const pvwLessonEl = document.getElementById('pvwAmrtfLessonText');
+      const pvwTimeEl = document.getElementById('pvwAmrtfTimeText');
+      const pvwStatusEl = document.getElementById('pvwAmrtfStatusText');
+      if (pvwLessonEl) pvwLessonEl.textContent = amrtf.lessonTitle || pvwMedia.title;
+      if (pvwTimeEl) pvwTimeEl.textContent = `${amrtf.currentTimeStr || '00:00'} / ${amrtf.totalTimeStr || '00:00'}`;
+      if (pvwStatusEl) {
+        pvwStatusEl.textContent = amrtf.connected
+          ? '🟢 已連線 · 按下中央 CUT 切換即可無縫推上大螢幕'
+          : '⚪ 尚未啟動 AMRTF-Desk · 請點選「🚀 啟動」後再 CUT 切換';
+      }
+    } else if (pvwMedia.type === 'text') {
+      pvwImg.style.display = 'none';
+      pvwVideoPlayer.style.display = 'none';
+      pvwVideoControls.style.display = 'none';
+      pvwNavRow.style.display = 'flex';
+      if (pvwTextStage && pvwTextCanvas) {
+        pvwTextStage.style.display = 'flex';
+        renderTextCanvasInto(pvwTextStage, pvwTextCanvas, pvwMedia, state.keyVisualUrl);
+      }
     }
   } else if (isPvwEmpty) {
     // 空槽待命 (長官指示：⚪ 空槽待命 (STANDBY) 不用出現，保持標題純淨留白)
@@ -992,30 +1245,255 @@ export function renderState(state) {
   syncMediaDock(state);
   renderPptDock(state);
   renderNoticeDock();
+  renderAmrtfDock(state);
+  renderTextDock(state);
   syncMiniTransportPill(state);
 }
 
-let currentDockTab = 'player'; // 'player' | 'ppt' | 'notice'
+let dockTabState = createDockTabState(null);
+let currentDockTab = dockTabState.activeTab; // 'player' | 'ppt' | 'notice' | 'amrtf' | null
+let savedMasterSectionFlexBeforeCollapse = null;
+let savedMediaWorkspaceFlexBeforeCollapse = null;
 let currentPptDockTargetSlot = 'pvw'; // 'pvw' | 'pgm'
 let currentPptSlideTextShapes = [];
 let previewCacheBust = 0;
 
-export function switchDockTab(tabName) {
-  if (!['player', 'ppt', 'notice'].includes(tabName)) return;
-  currentDockTab = tabName;
+function loadPersistedVisibleDockTabs() {
+  try {
+    const raw = localStorage.getItem(DOCK_TABS_STORAGE_KEY);
+    if (raw === null) return null;
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function savePersistedVisibleDockTabs(visibleTabs) {
+  try {
+    localStorage.setItem(DOCK_TABS_STORAGE_KEY, JSON.stringify(visibleTabs));
+  } catch {}
+}
+
+function renderDockTabAddMenu() {
+  const menu = document.getElementById('dockTabAddMenu');
+  if (!menu) return;
+
+  const hiddenItems = dockTabState.hiddenTabs
+    .map((id) => getDockTabMeta(id))
+    .filter(Boolean);
+
+  let html = '<div class="dock-tab-menu-header">按需開啟分頁</div>';
+  if (hiddenItems.length > 0) {
+    for (const item of hiddenItems) {
+      html += `<button type="button" class="dock-tab-menu-item" role="menuitem" data-show-dock-tab="${item.id}"><span>${item.label}</span><span style="color:#0284c7;font-weight:800;">＋</span></button>`;
+    }
+  } else {
+    html += `<div class="dock-tab-menu-empty">全部 ${ALL_DOCK_TAB_IDS.length} 個分頁均已顯示</div>`;
+  }
+
+  html += '<div class="dock-tab-menu-divider"></div>';
+  if (hiddenItems.length > 0) {
+    html += `<button type="button" class="dock-tab-menu-item is-action" role="menuitem" data-dock-tab-action="show-all"><span>👁️ 全部顯示 (${ALL_DOCK_TAB_IDS.length} 個分頁)</span></button>`;
+  }
+  html += '<button type="button" class="dock-tab-menu-item is-action" role="menuitem" data-dock-tab-action="restore-default"><span>↺ 恢復預設 (前 2 個分頁)</span></button>';
+
+  menu.innerHTML = html;
+}
+
+function closeDockTabAddMenu() {
+  const menu = document.getElementById('dockTabAddMenu');
+  const addBtn = document.getElementById('btnDockTabAdd');
+  if (menu) menu.style.display = 'none';
+  if (addBtn) addBtn.setAttribute('aria-expanded', 'false');
+}
+
+function openDockTabAddMenu() {
+  const menu = document.getElementById('dockTabAddMenu');
+  const addBtn = document.getElementById('btnDockTabAdd');
+  if (!menu || !addBtn) return;
+
+  renderDockTabAddMenu();
+  menu.style.display = 'flex';
+  menu.style.visibility = 'hidden';
+
+  const btnRect = addBtn.getBoundingClientRect();
+  const menuRect = menu.getBoundingClientRect();
+  const margin = 8;
+
+  // 優先往上彈出，若上方空間不足則往下彈出
+  let top = btnRect.top - menuRect.height - 6;
+  if (top < margin) {
+    top = Math.min(window.innerHeight - menuRect.height - margin, btnRect.bottom + 6);
+  }
+  let left = btnRect.left;
+  if (left + menuRect.width > window.innerWidth - margin) {
+    left = Math.max(margin, window.innerWidth - menuRect.width - margin);
+  }
+
+  menu.style.top = `${Math.max(margin, Math.round(top))}px`;
+  menu.style.left = `${Math.max(margin, Math.round(left))}px`;
+  menu.style.visibility = 'visible';
+  addBtn.setAttribute('aria-expanded', 'true');
+}
+
+function toggleDockTabAddMenu() {
+  const menu = document.getElementById('dockTabAddMenu');
+  if (!menu) return;
+  if (menu.style.display !== 'none') {
+    closeDockTabAddMenu();
+  } else {
+    openDockTabAddMenu();
+  }
+}
+
+export function applyDockTabState(nextState, { persist = true, broadcast = true } = {}) {
+  const wasCollapsed = dockTabState.isCollapsed;
+  dockTabState = nextState;
+  currentDockTab = dockTabState.activeTab;
+
+  if (persist) {
+    savePersistedVisibleDockTabs(dockTabState.visibleTabs);
+  }
+  if (broadcast && popoutSyncChannel) {
+    popoutSyncChannel.postMessage({
+      type: 'DOCK_TABS_SYNC',
+      visibleTabs: dockTabState.visibleTabs,
+      activeTab: dockTabState.activeTab
+    });
+  }
+
+  const visibleSet = new Set(dockTabState.visibleTabs);
+  const tabsList = document.getElementById('dockTabsList');
+  if (tabsList) {
+    tabsList.classList.toggle('is-empty', dockTabState.isCollapsed);
+  }
 
   document.querySelectorAll('#dockTabBar .dock-tab-btn').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.dockTab === tabName);
+    const tabId = btn.dataset.dockTab;
+    const isVisible = visibleSet.has(tabId);
+    btn.style.display = isVisible ? 'inline-flex' : 'none';
+    btn.classList.toggle('active', isVisible && tabId === dockTabState.activeTab);
+    btn.setAttribute('aria-selected', isVisible && tabId === dockTabState.activeTab ? 'true' : 'false');
   });
 
   document.querySelectorAll('#rightMediaWorkspace .dock-pane').forEach((pane) => {
-    pane.style.display = pane.dataset.dockPane === tabName ? 'flex' : 'none';
+    const showPane = !dockTabState.isCollapsed && pane.dataset.dockPane === dockTabState.activeTab;
+    pane.style.display = showPane ? 'flex' : 'none';
   });
 
+  const mediaWorkspace = document.getElementById('rightMediaWorkspace');
+  const hSplitter = document.getElementById('horizontalSplitter');
+  const masterSection = document.querySelector('.master-deck-section');
+
+  if (mediaWorkspace) {
+    mediaWorkspace.classList.toggle('is-collapsed', dockTabState.isCollapsed);
+  }
+  if (hSplitter) {
+    hSplitter.classList.toggle('is-dock-collapsed', dockTabState.isCollapsed);
+  }
+
+  // 全隱藏收合時釋放拖曳鎖定高度，讓上方雙監視器自動獲得最大空間；展開時無損還原
+  if (dockTabState.isCollapsed && !wasCollapsed) {
+    if (masterSection) {
+      savedMasterSectionFlexBeforeCollapse = masterSection.style.flex || '';
+      masterSection.style.flex = '1 1 auto';
+    }
+    if (mediaWorkspace) {
+      savedMediaWorkspaceFlexBeforeCollapse = mediaWorkspace.style.flex || '';
+      mediaWorkspace.style.flex = '';
+    }
+  } else if (!dockTabState.isCollapsed && wasCollapsed) {
+    if (masterSection && savedMasterSectionFlexBeforeCollapse !== null) {
+      masterSection.style.flex = savedMasterSectionFlexBeforeCollapse;
+      savedMasterSectionFlexBeforeCollapse = null;
+    }
+    if (mediaWorkspace && savedMediaWorkspaceFlexBeforeCollapse !== null) {
+      mediaWorkspace.style.flex = savedMediaWorkspaceFlexBeforeCollapse;
+      savedMediaWorkspaceFlexBeforeCollapse = null;
+    }
+  }
+
+  const addBtn = document.getElementById('btnDockTabAdd');
+  if (addBtn) {
+    addBtn.classList.toggle('is-restore-pill', dockTabState.isCollapsed);
+    addBtn.textContent = dockTabState.isCollapsed ? '＋ 開啟分頁' : '＋';
+    addBtn.title = dockTabState.isCollapsed
+      ? '所有分頁已隱藏，點此按需重新開啟分頁'
+      : (dockTabState.hiddenTabs.length > 0
+        ? `按需開啟隱藏的分頁（尚有 ${dockTabState.hiddenTabs.length} 個）`
+        : '管理分頁顯示設定');
+  }
+
+  if (currentState && !dockTabState.isCollapsed) {
+    if (currentDockTab === 'ppt') renderPptDock(currentState);
+    if (currentDockTab === 'notice') renderNoticeDock();
+    if (currentDockTab === 'amrtf') renderAmrtfDock(currentState);
+    if (currentDockTab === 'text') renderTextDock(currentState);
+  }
   if (currentState) {
-    if (tabName === 'ppt') renderPptDock(currentState);
-    if (tabName === 'notice') renderNoticeDock();
     syncMiniTransportPill(currentState);
+  }
+}
+
+export function switchDockTab(tabName) {
+  const next = selectDockTab(dockTabState, tabName);
+  applyDockTabState(next, { persist: true, broadcast: true });
+}
+
+export function hideDockTabById(tabId) {
+  const next = hideDockTab(dockTabState, tabId);
+  applyDockTabState(next, { persist: true, broadcast: true });
+}
+
+export function showDockTabById(tabId) {
+  const next = showDockTab(dockTabState, tabId);
+  applyDockTabState(next, { persist: true, broadcast: true });
+}
+
+function initDockTabsSystem() {
+  const persisted = loadPersistedVisibleDockTabs();
+  const initialState = createDockTabState(persisted);
+  applyDockTabState(initialState, { persist: false, broadcast: false });
+}
+
+function renderAmrtfDock(state) {
+  const amrtf = state?.amrtf || {};
+  const badge = document.getElementById('amrtfDockStatusBadge');
+  const info = document.getElementById('amrtfDockLessonInfo');
+  const offlineBox = document.getElementById('amrtfDockOfflineBox');
+  const iframe = document.getElementById('amrtfDeskIframe');
+  const launchBtn = document.getElementById('btnDockAmrtfLaunch');
+
+  if (badge) {
+    badge.textContent = amrtf.connected ? '🟢 已連線 (Port 9998)' : '⚪ 未連線 (Port 9998)';
+    badge.style.background = amrtf.connected ? '#10b981' : '#475569';
+  }
+  if (info) {
+    info.textContent = amrtf.connected
+      ? `${amrtf.lessonNumber ? `第 ${amrtf.lessonNumber} 講` : '大慈恩手抄稿'} · ${amrtf.isPlaying ? '▶ 播音中' : '⏸ 已暫停'} (${amrtf.currentTimeStr || '00:00'})`
+      : '尚未偵測到 AMRTF-Desk 執行中';
+  }
+  if (launchBtn) {
+    launchBtn.style.display = amrtf.connected ? 'none' : 'inline-flex';
+  }
+  if (offlineBox && iframe) {
+    if (amrtf.connected) {
+      offlineBox.style.display = 'none';
+      iframe.style.display = 'block';
+      const targetUrl = amrtf.deskUrl || 'http://127.0.0.1:9998/desk';
+      if (iframe.dataset.loadedSrc !== targetUrl) {
+        iframe.dataset.loadedSrc = targetUrl;
+        iframe.src = targetUrl;
+      }
+    } else {
+      offlineBox.style.display = 'flex';
+      iframe.style.display = 'none';
+      if (iframe.dataset.loadedSrc) {
+        delete iframe.dataset.loadedSrc;
+        iframe.removeAttribute('src');
+      }
+    }
   }
 }
 
@@ -1616,6 +2094,20 @@ function bindEvents() {
       return;
     }
 
+    // 0-A. 啟動大慈恩手抄稿 (AMRTF-Desk · Port 9998)
+    const launchAmrtfBtn = e.target.closest('.btn-launch-amrtf');
+    if (launchAmrtfBtn) {
+      launchAmrtfBtn.disabled = true;
+      launchAmrtfBtn.textContent = '⏳ 啟動中...';
+      launchAmrtfDesk().finally(() => {
+        setTimeout(() => {
+          launchAmrtfBtn.disabled = false;
+          launchAmrtfBtn.textContent = '🚀 啟動';
+        }, 2500);
+      });
+      return;
+    }
+
     // 0-B. 音訊純播放按鈕 (長官最新需求：不排進 PGM/PVW 直接現場放音)
     const purePlayAudioBtn = e.target.closest('.btn-pure-play-audio');
     if (purePlayAudioBtn) {
@@ -1633,6 +2125,81 @@ function bindEvents() {
           resumeTime = (Number(deskSeek.value) / 100) * dur;
         }
         togglePurePlayAudio({ ...audioItem, type: 'audio' }, resumeTime);
+      }
+      return;
+    }
+
+    // 0-A. 編輯左側文字速投卡：載入回下方文字速投工作塢並展開分頁
+    const editTextBtn = e.target.closest('.btn-edit-text-deck');
+    if (editTextBtn) {
+      e.stopPropagation();
+      const textId = editTextBtn.dataset.id;
+      const found = (currentState?.textPool || []).find((t) => t.id === textId);
+      if (found) {
+        loadTextDeckIntoEditor(found, { pushPvw: true });
+        switchDockTab('text');
+      }
+      return;
+    }
+
+    // 0-B. 永久刪除素材檔案鈕（音檔 / 錄音 / 文字卡）：明確二次確認，並偵測文字卡綁定
+    const deleteAssetBtn = e.target.closest('.btn-delete-asset-perm');
+    if (deleteAssetBtn) {
+      e.stopPropagation();
+      const assetId = deleteAssetBtn.dataset.id;
+      const assetType = deleteAssetBtn.dataset.type;
+      const fileName = deleteAssetBtn.dataset.fileName || '';
+      const isRecording = deleteAssetBtn.dataset.isRecording === '1';
+      const title = deleteAssetBtn.dataset.title || fileName || assetId;
+
+      if (assetType === 'text') {
+        const ok = window.confirm(`確定要永久刪除文字卡「${title}」？\n刪除後將從硬碟移除且無法復原。`);
+        if (!ok) return;
+        fetch('/api/texts/delete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: assetId })
+        })
+          .then((r) => r.json())
+          .then((d) => {
+            if (d?.state) renderState(d.state);
+            if (textEditorDraft.id === assetId) {
+              resetTextEditorDraft();
+            }
+          })
+          .catch(() => {});
+        return;
+      }
+
+      if (assetType === 'audio') {
+        const boundTexts = (currentState?.textPool || []).filter(
+          (t) => t.audioId === assetId || (fileName && t.audioFileName === fileName)
+        );
+        const boundHint = boundTexts.length > 0
+          ? `\n\n⚠️ 注意：此音檔正被以下文字卡綁定：\n「${boundTexts.map((t) => t.title).join('」、「')}」\n刪除後將一併解除綁定！`
+          : '';
+        const ok = window.confirm(`確定要永久刪除${isRecording ? '錄音檔' : '音檔'}「${title}」？\n刪除後將從硬碟移除且無法復原。${boundHint}`);
+        if (!ok) return;
+        fetch('/api/assets/delete-audio', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: assetId, fileName, isRecording })
+        })
+          .then((r) => r.json())
+          .then((d) => {
+            if (d?.state) renderState(d.state);
+            if (textEditorDraft.audioId === assetId || (fileName && textEditorDraft.audioFileName === fileName)) {
+              textEditorDraft.audioId = null;
+              textEditorDraft.audioUrl = null;
+              textEditorDraft.audioFileName = null;
+              textEditorDraft.audioTitle = null;
+              textEditorDraft.hasAudio = false;
+              textEditorDraft.displayMode = 'page';
+              syncTextEditorInputsFromDraft();
+            }
+          })
+          .catch(() => {});
+        return;
       }
       return;
     }
@@ -1759,12 +2326,76 @@ function bindEvents() {
   const dockTabBar = document.getElementById('dockTabBar');
   if (dockTabBar) {
     dockTabBar.addEventListener('click', (e) => {
+      const closeBtn = e.target.closest('.dock-tab-close');
+      if (closeBtn && closeBtn.dataset.closeDockTab) {
+        e.stopPropagation();
+        closeDockTabAddMenu();
+        hideDockTabById(closeBtn.dataset.closeDockTab);
+        return;
+      }
       const tabBtn = e.target.closest('.dock-tab-btn');
       if (tabBtn && tabBtn.dataset.dockTab) {
+        closeDockTabAddMenu();
         switchDockTab(tabBtn.dataset.dockTab);
       }
     });
+    dockTabBar.addEventListener('keydown', (e) => {
+      const closeBtn = e.target.closest('.dock-tab-close');
+      if (closeBtn && closeBtn.dataset.closeDockTab && (e.key === 'Enter' || e.key === ' ')) {
+        e.preventDefault();
+        e.stopPropagation();
+        closeDockTabAddMenu();
+        hideDockTabById(closeBtn.dataset.closeDockTab);
+      }
+    });
   }
+
+  const btnDockTabAdd = document.getElementById('btnDockTabAdd');
+  if (btnDockTabAdd) {
+    btnDockTabAdd.addEventListener('click', (e) => {
+      e.stopPropagation();
+      toggleDockTabAddMenu();
+    });
+  }
+
+  const dockTabAddMenu = document.getElementById('dockTabAddMenu');
+  if (dockTabAddMenu) {
+    dockTabAddMenu.addEventListener('click', (e) => {
+      const showBtn = e.target.closest('[data-show-dock-tab]');
+      if (showBtn && showBtn.dataset.showDockTab) {
+        showDockTabById(showBtn.dataset.showDockTab);
+        closeDockTabAddMenu();
+        return;
+      }
+      const actionBtn = e.target.closest('[data-dock-tab-action]');
+      if (actionBtn) {
+        if (actionBtn.dataset.dockTabAction === 'show-all') {
+          applyDockTabState(showAllDockTabs(dockTabState), { persist: true, broadcast: true });
+        } else if (actionBtn.dataset.dockTabAction === 'restore-default') {
+          applyDockTabState(restoreDefaultDockTabs(), { persist: true, broadcast: true });
+        }
+        closeDockTabAddMenu();
+      }
+    });
+  }
+
+  document.addEventListener('click', (e) => {
+    const menu = document.getElementById('dockTabAddMenu');
+    if (!menu || menu.style.display === 'none') return;
+    if (!menu.contains(e.target) && e.target !== document.getElementById('btnDockTabAdd')) {
+      closeDockTabAddMenu();
+    }
+  });
+
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      closeDockTabAddMenu();
+    }
+  });
+
+  window.addEventListener('resize', () => {
+    closeDockTabAddMenu();
+  });
 
   const btnDockMiniToggle = document.getElementById('btnDockMiniToggle');
   if (btnDockMiniToggle) {
@@ -2274,6 +2905,37 @@ function bindEvents() {
     });
   }
 
+  // 大慈恩手抄稿 PGM 快捷控制與工作塢按鈕綁定
+  document.getElementById('btnPgmAmrtfRewind')?.addEventListener('click', () => sendAmrtfCommand('rewind_5s'));
+  document.getElementById('btnPgmAmrtfPlayPause')?.addEventListener('click', () => sendAmrtfCommand('toggle_play'));
+  document.getElementById('btnPgmAmrtfForward')?.addEventListener('click', () => sendAmrtfCommand('forward_5s'));
+  const btnDockAmrtfLaunch = document.getElementById('btnDockAmrtfLaunch');
+  if (btnDockAmrtfLaunch) {
+    btnDockAmrtfLaunch.addEventListener('click', async () => {
+      const infoEl = document.getElementById('amrtfDockLessonInfo');
+      btnDockAmrtfLaunch.disabled = true;
+      btnDockAmrtfLaunch.textContent = '⏳ 啟動中...';
+      const res = await launchAmrtfDesk();
+      if (!res || !res.ok) {
+        if (infoEl) infoEl.textContent = `❌ 啟動失敗：${res?.error || '無法連線主控台伺服器 (Port 8890)'}`;
+        btnDockAmrtfLaunch.disabled = false;
+        btnDockAmrtfLaunch.textContent = '🚀 啟動大慈恩';
+        return;
+      }
+      if (infoEl) infoEl.textContent = '⏳ 正在喚起 AMRTF-Desk (Port 9998)，等待連線...';
+      setTimeout(() => {
+        btnDockAmrtfLaunch.disabled = false;
+        btnDockAmrtfLaunch.textContent = '🚀 啟動大慈恩';
+      }, 3000);
+    });
+  }
+  document.getElementById('btnDockAmrtfPvw')?.addEventListener('click', () => dispatchAction('LOAD_AMRTF_PVW'));
+  document.getElementById('btnDockAmrtfPgm')?.addEventListener('click', () => dispatchAction('PLAY_AMRTF_PGM'));
+  document.getElementById('btnDockAmrtfExternal')?.addEventListener('click', () => {
+    const url = currentState?.amrtf?.deskUrl || 'http://127.0.0.1:9998/desk';
+    window.open(url, 'amrtf_desk_external', 'width=760,height=840');
+  });
+
   // 鍵盤與無線簡報筆 (USB HID Presenter Remote) 全域翻頁與動畫推進支援
   let keyStepChain = Promise.resolve();
   window.addEventListener('keydown', (e) => {
@@ -2286,6 +2948,37 @@ function bindEvents() {
     }
 
     const key = e.key;
+    const isAmrtfPgm = currentState && currentState.outputMode === 'amrtf';
+
+    // 📖 大慈恩手抄稿 PGM 鍵盤接管：空白鍵 ➔ 播放/暫停、左/右方向鍵 ➔ 快退/快進 ±5 秒
+    if (isAmrtfPgm) {
+      if (key === ' ' || key === 'Spacebar') {
+        e.preventDefault();
+        e.stopPropagation();
+        keyStepChain = keyStepChain.then(() => sendAmrtfCommand('toggle_play')).catch(() => {});
+        return;
+      }
+      if (key === 'ArrowLeft') {
+        e.preventDefault();
+        e.stopPropagation();
+        keyStepChain = keyStepChain.then(() => sendAmrtfCommand('rewind_5s')).catch(() => {});
+        return;
+      }
+      if (key === 'ArrowRight') {
+        e.preventDefault();
+        e.stopPropagation();
+        keyStepChain = keyStepChain.then(() => sendAmrtfCommand('forward_5s')).catch(() => {});
+        return;
+      }
+      if (key === '.' || key === 'b' || key === 'B') {
+        e.preventDefault();
+        e.stopPropagation();
+        keyStepChain = keyStepChain.then(() => dispatchAction('TOGGLE_BLACK')).catch(() => {});
+        return;
+      }
+      return;
+    }
+
     // 簡報筆與鍵盤「下一頁 / 下一個動畫」：PageDown, ArrowRight, ArrowDown, Space, Enter, N
     if (
       key === 'PageDown' ||
@@ -2587,6 +3280,10 @@ function initPopoutSystem() {
             renderScheduleQueue(currentState);
             syncMediaDock(currentState);
           }
+        }
+        if (ev.data.type === 'DOCK_TABS_SYNC') {
+          const synced = createDockTabState(ev.data.visibleTabs, ev.data.activeTab);
+          applyDockTabState(synced, { persist: false, broadcast: false });
         }
       });
     }
@@ -2964,8 +3661,827 @@ function initHelpGuideSystem() {
   });
 }
 
+// ============================================================================
+// 📝 Vox 文字速投、1:1 等比畫布、音檔逐句跟讀與內建 .webm 錄音系統
+// ============================================================================
+
+let textEditorDraft = normalizeTextDeckPayload({
+  id: 'text-draft',
+  title: '',
+  text: '',
+  ...DEFAULT_TEXT_DECK_CONFIG
+});
+
+let textPreviewDebounceTimer = null;
+let mediaRecorderInstance = null;
+let recordingStream = null;
+let recordingChunks = [];
+let recordingStartedAt = 0;
+let recordingTimerInterval = null;
+let isRecordingActive = false;
+let isReCueMode = false;
+let activeCueStepIndex = 0;
+let lastEnumeratedMicsSignature = '';
+let recordingAudioCtx = null;
+let recordingAnalyser = null;
+let recordingMeterRaf = 0;
+
+function fitTextCanvasToViewport(viewportEl, canvasEl) {
+  if (!viewportEl || !canvasEl) return;
+  const rect = viewportEl.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return;
+  const scale = Math.min(rect.width / CANVAS_BASE_WIDTH, rect.height / CANVAS_BASE_HEIGHT);
+  canvasEl.style.transform = `scale(${scale})`;
+}
+
+const textCanvasResizeObserver = typeof ResizeObserver !== 'undefined'
+  ? new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const vp = entry.target;
+        const canvas = vp.querySelector('.text-stage-canvas');
+        if (canvas) fitTextCanvasToViewport(vp, canvas);
+      }
+    })
+  : null;
+
+function renderTextCanvasInto(viewportEl, canvasEl, rawTextDeck, keyVisualUrl = null) {
+  if (!viewportEl || !canvasEl || !rawTextDeck) return;
+  const textDeck = normalizeTextDeckPayload(rawTextDeck);
+  const theme = TEXT_THEMES[textDeck.theme] || TEXT_THEMES.dark;
+  const layout = paginateTextDeck(textDeck);
+  const isKvOverlay = textDeck.theme === 'kv-overlay';
+
+  if (isKvOverlay && keyVisualUrl) {
+    viewportEl.style.backgroundImage = `url("${keyVisualUrl}")`;
+    viewportEl.style.backgroundSize = 'cover';
+    viewportEl.style.backgroundPosition = 'center';
+    viewportEl.style.backgroundColor = '#0b1120';
+    canvasEl.style.backgroundColor = 'transparent';
+  } else {
+    viewportEl.style.backgroundImage = 'none';
+    viewportEl.style.backgroundColor = isKvOverlay ? '#0b1120' : theme.bg;
+    canvasEl.style.backgroundColor = isKvOverlay ? 'transparent' : theme.bg;
+  }
+  canvasEl.style.color = theme.color;
+  canvasEl.innerHTML = '';
+
+  if (textDeck.hasAudio && textDeck.displayMode === 'focus') {
+    const curText = layout.sentences[textDeck.currentSentence] || layout.sentences[0] || textDeck.text || '（請於下方輸入文字）';
+    const box = document.createElement('div');
+    box.className = 'text-stage-focus-wrap';
+    box.style.width = `${textDeck.contentWidthPct}%`;
+    box.style.bottom = `${textDeck.focusBoxOffsetPct ?? 10}%`;
+    box.style.backgroundColor = isKvOverlay ? theme.cardBg : (textDeck.theme === 'paper' ? 'rgba(255,255,255,0.92)' : 'rgba(15,23,42,0.84)');
+    box.style.color = textDeck.theme === 'paper' ? theme.color : theme.highlightColor;
+    box.style.fontSize = `${Math.round(textDeck.fontSize * 1.2)}px`;
+    box.style.lineHeight = String(textDeck.lineHeight);
+    box.textContent = curText;
+    canvasEl.appendChild(box);
+  } else {
+    const inner = document.createElement('div');
+    inner.className = isKvOverlay ? 'text-stage-inner text-stage-card-box' : 'text-stage-inner';
+    inner.style.width = `${textDeck.contentWidthPct}%`;
+    inner.style.fontSize = `${textDeck.fontSize}px`;
+    inner.style.lineHeight = String(textDeck.lineHeight);
+    inner.style.textAlign = textDeck.align === 'center' ? 'center' : 'left';
+    inner.style.gap = `${Math.round(textDeck.fontSize * 0.36)}px`;
+    if (isKvOverlay) {
+      inner.style.backgroundColor = theme.cardBg;
+    }
+
+    const page = layout.pages[textDeck.currentPage] || layout.pages[0] || { sentenceIndices: [], sentences: [] };
+    if (page.sentences.length === 0) {
+      const emptyEl = document.createElement('div');
+      emptyEl.style.opacity = '0.45';
+      emptyEl.style.textAlign = 'center';
+      emptyEl.textContent = '（請於下方文字速投分頁貼入文字）';
+      inner.appendChild(emptyEl);
+    } else {
+      page.sentences.forEach((sent, idx) => {
+        const globalIdx = page.sentenceIndices[idx];
+        const p = document.createElement('div');
+        p.className = 'text-stage-sentence';
+        p.textContent = sent;
+        if (textDeck.hasAudio) {
+          if (globalIdx === textDeck.currentSentence) {
+            p.style.backgroundColor = theme.highlightBg;
+            p.style.color = theme.highlightColor;
+            p.style.fontWeight = '800';
+            p.style.opacity = '1';
+          } else {
+            p.style.opacity = String(theme.dimOpacity);
+          }
+        }
+        inner.appendChild(p);
+      });
+    }
+    canvasEl.appendChild(inner);
+  }
+
+  fitTextCanvasToViewport(viewportEl, canvasEl);
+}
+
+function formatCueSec(sec) {
+  if (sec === null || sec === undefined || !Number.isFinite(Number(sec))) return '--:--';
+  const s = Math.max(0, Number(sec));
+  const m = Math.floor(s / 60);
+  const rem = (s % 60).toFixed(1).padStart(4, '0');
+  return `${String(m).padStart(2, '0')}:${rem}`;
+}
+
+function resetTextEditorDraft() {
+  textEditorDraft = normalizeTextDeckPayload({
+    id: 'text-draft',
+    title: '',
+    text: '',
+    ...DEFAULT_TEXT_DECK_CONFIG
+  });
+  syncTextEditorInputsFromDraft();
+  renderTextDock(currentState);
+}
+
+function loadTextDeckIntoEditor(deck, { pushPvw = false } = {}) {
+  textEditorDraft = normalizeTextDeckPayload(deck);
+  syncTextEditorInputsFromDraft();
+  renderTextDock(currentState);
+  if (pushPvw) {
+    dispatchAction('LOAD_TEXT_PVW', { textDeck: textEditorDraft });
+  }
+}
+
+function syncTextEditorInputsFromDraft() {
+  const titleInput = document.getElementById('textDeckTitleInput');
+  const contentInput = document.getElementById('textDeckContentInput');
+  const splitSelect = document.getElementById('textSplitModeSelect');
+  const fontSlider = document.getElementById('textFontSizeSlider');
+  const fontVal = document.getElementById('textFontSizeVal');
+  const widthSlider = document.getElementById('textWidthSlider');
+  const widthVal = document.getElementById('textWidthVal');
+  const lhSlider = document.getElementById('textLineHeightSlider');
+  const lhVal = document.getElementById('textLineHeightVal');
+  const themeSelect = document.getElementById('textThemeSelect');
+  const alignSelect = document.getElementById('textAlignSelect');
+  const displayModeSelect = document.getElementById('textDisplayModeSelect');
+  const saveBtn = document.getElementById('btnSaveTextDeck');
+
+  if (titleInput && document.activeElement !== titleInput) {
+    titleInput.value = textEditorDraft.id === 'text-draft' && !textEditorDraft.text ? '' : (textEditorDraft.title || '');
+  }
+  if (contentInput && document.activeElement !== contentInput) {
+    contentInput.value = textEditorDraft.text || '';
+  }
+  if (splitSelect) splitSelect.value = textEditorDraft.splitMode || 'punctuation';
+  if (fontSlider) fontSlider.value = String(textEditorDraft.fontSize);
+  if (fontVal) fontVal.textContent = `${textEditorDraft.fontSize}px`;
+  if (widthSlider) widthSlider.value = String(textEditorDraft.contentWidthPct);
+  if (widthVal) widthVal.textContent = `${textEditorDraft.contentWidthPct}%`;
+  if (lhSlider) lhSlider.value = String(textEditorDraft.lineHeight);
+  if (lhVal) lhVal.textContent = Number(textEditorDraft.lineHeight).toFixed(2);
+  if (themeSelect) themeSelect.value = textEditorDraft.theme || 'dark';
+  if (alignSelect) alignSelect.value = textEditorDraft.align || 'left';
+  if (displayModeSelect) {
+    displayModeSelect.disabled = !textEditorDraft.hasAudio;
+    displayModeSelect.value = textEditorDraft.hasAudio ? (textEditorDraft.displayMode || 'page') : 'page';
+  }
+  if (saveBtn) {
+    saveBtn.textContent = textEditorDraft.id && textEditorDraft.id !== 'text-draft' ? '💾 更新流程卡' : '➕ 加入流程';
+  }
+}
+
+function renderTextDock(state) {
+  const audioSelect = document.getElementById('textAudioBindSelect');
+  const cuePanel = document.getElementById('textAudioCuePanel');
+  const cueAudio = document.getElementById('textDockCueAudio');
+  const sentList = document.getElementById('textSentenceList');
+  const summaryBadge = document.getElementById('textLayoutSummaryBadge');
+  const displayModeSelect = document.getElementById('textDisplayModeSelect');
+
+  const normalized = normalizeTextDeckPayload(textEditorDraft);
+  textEditorDraft = normalized;
+  const layout = paginateTextDeck(normalized);
+
+  if (summaryBadge) {
+    summaryBadge.textContent = normalized.hasAudio
+      ? `${layout.totalPages} 頁 · ${layout.sentences.length} 句 · 🎙️ 已綁音檔`
+      : `${layout.totalPages} 頁 · ${layout.sentences.length} 句`;
+  }
+
+  if (displayModeSelect) {
+    displayModeSelect.disabled = !normalized.hasAudio;
+    displayModeSelect.value = normalized.hasAudio ? normalized.displayMode : 'page';
+  }
+
+  if (audioSelect) {
+    const audioPool = state?.audioPool || [];
+    const curVal = normalized.audioId || '';
+    const optionsHtml = ['<option value="">🔇 無音檔（單純整頁自動分頁）</option>'];
+    for (const a of audioPool) {
+      const prefix = a.isRecording ? '🎙️ ' : '🎵 ';
+      optionsHtml.push(`<option value="${a.id}">${prefix}${a.title || a.fileName}</option>`);
+    }
+    const nextHtml = optionsHtml.join('');
+    if (audioSelect.dataset.lastHtml !== nextHtml) {
+      audioSelect.innerHTML = nextHtml;
+      audioSelect.dataset.lastHtml = nextHtml;
+    }
+    audioSelect.value = curVal;
+  }
+
+  if (cuePanel) {
+    cuePanel.style.display = normalized.hasAudio ? 'flex' : 'none';
+  }
+  const boundAudioItem = normalized.hasAudio
+    ? (state?.audioPool || []).find(
+        (a) => a.id === normalized.audioId || (normalized.audioFileName && a.fileName === normalized.audioFileName)
+      )
+    : null;
+  const renameAudioBtn = document.getElementById('btnTextRenameAudio');
+  const downloadAudioBtn = document.getElementById('btnTextDownloadAudio');
+  if (renameAudioBtn) {
+    renameAudioBtn.style.display = boundAudioItem?.isRecording ? 'inline-flex' : 'none';
+  }
+  if (downloadAudioBtn) {
+    if (normalized.hasAudio && normalized.audioUrl) {
+      downloadAudioBtn.href = normalized.audioUrl;
+      downloadAudioBtn.download = normalized.audioFileName || `${normalized.audioTitle || 'recording'}.webm`;
+      downloadAudioBtn.style.display = 'inline-flex';
+    } else {
+      downloadAudioBtn.removeAttribute('href');
+      downloadAudioBtn.style.display = 'none';
+    }
+  }
+  if (cueAudio && normalized.hasAudio && normalized.audioUrl) {
+    if (cueAudio.getAttribute('src') !== normalized.audioUrl) {
+      cueAudio.src = normalized.audioUrl;
+    }
+  } else if (cueAudio && !normalized.hasAudio && cueAudio.getAttribute('src')) {
+    cueAudio.pause();
+    cueAudio.removeAttribute('src');
+  }
+
+  if (sentList && normalized.hasAudio) {
+    sentList.innerHTML = '';
+    layout.sentences.forEach((sent, idx) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      const isCur = idx === normalized.currentSentence;
+      btn.className = `text-sentence-item ${isCur ? 'is-active' : ''}`;
+      const cueLabel = formatCueSec(normalized.cues?.[idx]);
+      btn.innerHTML = `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${idx + 1}. ${sent.replace(/</g, '&lt;')}</span><span class="text-sentence-cue-tag">${cueLabel}</span>`;
+      btn.addEventListener('click', () => {
+        textEditorDraft.currentSentence = idx;
+        textEditorDraft.currentPage = layout.sentenceToPage[idx] ?? 0;
+        if (currentState?.outputMode === 'text' && currentState?.activeMedia?.id === textEditorDraft.id) {
+          dispatchAction('UPDATE_PGM_TEXT_STATE', { currentSentence: idx });
+        } else {
+          dispatchAction('LOAD_TEXT_PVW', { textDeck: textEditorDraft });
+        }
+        renderTextDock(currentState);
+      });
+      sentList.appendChild(btn);
+    });
+  }
+}
+
+function stopRecordingMeter() {
+  if (recordingMeterRaf) {
+    cancelAnimationFrame(recordingMeterRaf);
+    recordingMeterRaf = 0;
+  }
+  if (recordingAnalyser) {
+    try { recordingAnalyser.disconnect(); } catch {}
+    recordingAnalyser = null;
+  }
+  if (recordingAudioCtx) {
+    try { recordingAudioCtx.close().catch(() => {}); } catch {}
+    recordingAudioCtx = null;
+  }
+  const wrap = document.getElementById('textRecordMeterWrap');
+  const fill = document.getElementById('textRecordMeterFill');
+  if (fill) {
+    fill.style.width = '0%';
+    fill.style.background = '#22c55e';
+  }
+  if (wrap) wrap.style.display = 'none';
+}
+
+function startRecordingMeter(stream) {
+  stopRecordingMeter();
+  const wrap = document.getElementById('textRecordMeterWrap');
+  const fill = document.getElementById('textRecordMeterFill');
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!stream || !wrap || !fill || !AudioCtx) return;
+  try {
+    recordingAudioCtx = new AudioCtx();
+    const source = recordingAudioCtx.createMediaStreamSource(stream);
+    recordingAnalyser = recordingAudioCtx.createAnalyser();
+    recordingAnalyser.fftSize = 256;
+    source.connect(recordingAnalyser);
+    wrap.style.display = 'block';
+
+    const data = new Uint8Array(recordingAnalyser.fftSize);
+    const tick = () => {
+      if (!recordingAnalyser || !isRecordingActive) return;
+      recordingAnalyser.getByteTimeDomainData(data);
+      let sumSq = 0;
+      for (let i = 0; i < data.length; i++) {
+        const norm = (data[i] - 128) / 128;
+        sumSq += norm * norm;
+      }
+      const rms = Math.sqrt(sumSq / data.length);
+      const pct = Math.min(100, Math.max(4, Math.round(rms * 320)));
+      fill.style.width = `${pct}%`;
+      fill.style.background = pct >= 85 ? '#ef4444' : pct >= 60 ? '#f59e0b' : '#22c55e';
+      recordingMeterRaf = requestAnimationFrame(tick);
+    };
+    recordingMeterRaf = requestAnimationFrame(tick);
+  } catch {
+    stopRecordingMeter();
+  }
+}
+
+async function refreshMicDeviceList({ force = false, requestPermission = false } = {}) {
+  const micSelect = document.getElementById('textMicSelect');
+  if (!micSelect || !navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
+  try {
+    if (requestPermission && navigator.mediaDevices.getUserMedia) {
+      let tempStream = null;
+      try {
+        tempStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      } finally {
+        tempStream?.getTracks().forEach((t) => t.stop());
+      }
+    }
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const audioInputs = devices.filter((d) => d.kind === 'audioinput');
+    const signature = audioInputs.map((d) => `${d.deviceId}|${d.label || ''}`).join(';;');
+    if (!force && signature === lastEnumeratedMicsSignature && micSelect.options.length > 1) return;
+    lastEnumeratedMicsSignature = signature;
+    const prevVal = micSelect.value;
+    micSelect.innerHTML = '<option value="">🎙️ 預設麥克風</option>';
+    audioInputs.forEach((d, idx) => {
+      const opt = document.createElement('option');
+      opt.value = d.deviceId;
+      opt.textContent = `🎙️ ${d.label || `麥克風裝置 #${idx + 1}`}`;
+      micSelect.appendChild(opt);
+    });
+    if (prevVal && [...micSelect.options].some((o) => o.value === prevVal)) {
+      micSelect.value = prevVal;
+    }
+  } catch {}
+}
+
+function scheduleTextPreviewSync() {
+  if (textPreviewDebounceTimer) clearTimeout(textPreviewDebounceTimer);
+  textPreviewDebounceTimer = setTimeout(() => {
+    textEditorDraft = normalizeTextDeckPayload(textEditorDraft);
+    renderTextDock(currentState);
+    if (textEditorDraft.text.trim()) {
+      dispatchAction('LOAD_TEXT_PVW', { textDeck: textEditorDraft });
+    }
+  }, 120);
+}
+
+function markNextSentenceCue(elapsedSec) {
+  const layout = paginateTextDeck(textEditorDraft);
+  if (layout.sentences.length === 0) return;
+  if (!Array.isArray(textEditorDraft.cues)) {
+    textEditorDraft.cues = new Array(layout.sentences.length).fill(null);
+  }
+  const idx = Math.min(activeCueStepIndex, layout.sentences.length - 1);
+  textEditorDraft.cues[idx] = Math.round(Math.max(0, elapsedSec) * 100) / 100;
+  textEditorDraft.currentSentence = idx;
+  textEditorDraft.currentPage = layout.sentenceToPage[idx] ?? 0;
+  activeCueStepIndex = Math.min(layout.sentences.length - 1, idx + 1);
+  renderTextDock(currentState);
+  dispatchAction('LOAD_TEXT_PVW', { textDeck: textEditorDraft });
+}
+
+function initTextDockSystem() {
+  const pgmVp = document.getElementById('pgmTextStage');
+  const pvwVp = document.getElementById('pvwTextStage');
+  if (textCanvasResizeObserver) {
+    if (pgmVp) textCanvasResizeObserver.observe(pgmVp);
+    if (pvwVp) textCanvasResizeObserver.observe(pvwVp);
+  }
+
+  refreshMicDeviceList();
+  navigator.mediaDevices?.addEventListener?.('devicechange', () => refreshMicDeviceList({ force: true }));
+
+  const micSelectEl = document.getElementById('textMicSelect');
+  const refreshMicBtn = document.getElementById('btnRefreshTextMics');
+  const renameAudioBtn = document.getElementById('btnTextRenameAudio');
+
+  refreshMicBtn?.addEventListener('click', async () => {
+    refreshMicBtn.disabled = true;
+    try {
+      await refreshMicDeviceList({ force: true, requestPermission: true });
+    } finally {
+      refreshMicBtn.disabled = false;
+    }
+  });
+
+  micSelectEl?.addEventListener('focus', async () => {
+    const hasAnonymous = [...micSelectEl.options].some((o) => o.textContent.includes('麥克風裝置 #'));
+    if (!hasAnonymous) return;
+    try {
+      const perm = await navigator.permissions?.query?.({ name: 'microphone' });
+      if (perm?.state === 'granted') {
+        await refreshMicDeviceList({ force: true });
+      }
+    } catch {}
+  });
+
+  renameAudioBtn?.addEventListener('click', async () => {
+    if (!textEditorDraft.hasAudio || !textEditorDraft.audioId) return;
+    const currentLabel = textEditorDraft.audioTitle || textEditorDraft.audioFileName || '';
+    const nextName = window.prompt('請輸入新的錄音檔名稱（不需填寫副檔名）：', currentLabel);
+    if (!nextName || !nextName.trim() || nextName.trim() === currentLabel.trim()) return;
+    try {
+      const res = await fetch('/api/recordings/rename', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: textEditorDraft.audioId,
+          fileName: textEditorDraft.audioFileName,
+          newTitle: nextName.trim()
+        })
+      });
+      const data = await res.json();
+      if (!data?.ok) {
+        window.alert(`改名失敗：${data?.error || '未知錯誤'}`);
+        return;
+      }
+      if (data.recording) {
+        textEditorDraft.audioId = data.recording.id;
+        textEditorDraft.audioUrl = data.recording.url;
+        textEditorDraft.audioFileName = data.recording.fileName;
+        textEditorDraft.audioTitle = data.recording.title || data.recording.fileName;
+      }
+      if (data.state) renderState(data.state);
+      syncTextEditorInputsFromDraft();
+      renderTextDock(currentState);
+      if (textEditorDraft.text.trim()) {
+        dispatchAction('LOAD_TEXT_PVW', { textDeck: textEditorDraft });
+      }
+    } catch (err) {
+      window.alert(`改名失敗：${err.message || err}`);
+    }
+  });
+
+  const titleInput = document.getElementById('textDeckTitleInput');
+  const contentInput = document.getElementById('textDeckContentInput');
+  const splitSelect = document.getElementById('textSplitModeSelect');
+  const fontSlider = document.getElementById('textFontSizeSlider');
+  const widthSlider = document.getElementById('textWidthSlider');
+  const lhSlider = document.getElementById('textLineHeightSlider');
+  const themeSelect = document.getElementById('textThemeSelect');
+  const alignSelect = document.getElementById('textAlignSelect');
+  const displayModeSelect = document.getElementById('textDisplayModeSelect');
+  const audioSelect = document.getElementById('textAudioBindSelect');
+  const audioFileInput = document.getElementById('textAudioFileInput');
+  const subtitleFileInput = document.getElementById('textSubtitleFileInput');
+  const recBtn = document.getElementById('btnTextRecordToggle');
+  const markCueBtn = document.getElementById('btnTextMarkCue');
+  const recTimerEl = document.getElementById('textRecordTimer');
+  const reCueBtn = document.getElementById('btnTextReCueToggle');
+  const cueAudio = document.getElementById('textDockCueAudio');
+
+  titleInput?.addEventListener('input', () => {
+    textEditorDraft.title = titleInput.value;
+    scheduleTextPreviewSync();
+  });
+
+  contentInput?.addEventListener('input', () => {
+    textEditorDraft.text = contentInput.value;
+    scheduleTextPreviewSync();
+  });
+
+  splitSelect?.addEventListener('change', () => {
+    textEditorDraft.splitMode = splitSelect.value;
+    textEditorDraft.currentPage = 0;
+    textEditorDraft.currentSentence = 0;
+    scheduleTextPreviewSync();
+  });
+
+  fontSlider?.addEventListener('input', () => {
+    textEditorDraft.fontSize = Number(fontSlider.value) || 56;
+    const valEl = document.getElementById('textFontSizeVal');
+    if (valEl) valEl.textContent = `${textEditorDraft.fontSize}px`;
+    scheduleTextPreviewSync();
+  });
+
+  widthSlider?.addEventListener('input', () => {
+    textEditorDraft.contentWidthPct = Number(widthSlider.value) || 84;
+    const valEl = document.getElementById('textWidthVal');
+    if (valEl) valEl.textContent = `${textEditorDraft.contentWidthPct}%`;
+    scheduleTextPreviewSync();
+  });
+
+  lhSlider?.addEventListener('input', () => {
+    textEditorDraft.lineHeight = Number(lhSlider.value) || 1.55;
+    const valEl = document.getElementById('textLineHeightVal');
+    if (valEl) valEl.textContent = textEditorDraft.lineHeight.toFixed(2);
+    scheduleTextPreviewSync();
+  });
+
+  themeSelect?.addEventListener('change', () => {
+    textEditorDraft.theme = themeSelect.value;
+    scheduleTextPreviewSync();
+  });
+
+  alignSelect?.addEventListener('change', () => {
+    textEditorDraft.align = alignSelect.value;
+    scheduleTextPreviewSync();
+  });
+
+  displayModeSelect?.addEventListener('change', () => {
+    textEditorDraft.displayMode = displayModeSelect.value;
+    scheduleTextPreviewSync();
+  });
+
+  audioSelect?.addEventListener('change', () => {
+    const selectedId = audioSelect.value;
+    if (!selectedId) {
+      textEditorDraft.audioId = null;
+      textEditorDraft.audioUrl = null;
+      textEditorDraft.audioFileName = null;
+      textEditorDraft.audioTitle = null;
+      textEditorDraft.hasAudio = false;
+      textEditorDraft.displayMode = 'page';
+    } else {
+      const found = (currentState?.audioPool || []).find((a) => a.id === selectedId);
+      if (found) {
+        textEditorDraft.audioId = found.id;
+        textEditorDraft.audioUrl = found.url;
+        textEditorDraft.audioFileName = found.fileName;
+        textEditorDraft.audioTitle = found.title || found.fileName;
+        textEditorDraft.hasAudio = true;
+      }
+    }
+    syncTextEditorInputsFromDraft();
+    scheduleTextPreviewSync();
+  });
+
+  // 挑選本機音檔上傳並自動綁定
+  document.getElementById('btnPickTextAudio')?.addEventListener('click', () => {
+    audioFileInput?.click();
+  });
+
+  audioFileInput?.addEventListener('change', async () => {
+    const file = audioFileInput.files?.[0];
+    if (!file) return;
+    try {
+      const res = await fetch(`/api/upload-media?filename=${encodeURIComponent(file.name)}`, {
+        method: 'POST',
+        body: file
+      });
+      const data = await res.json();
+      if (data?.state) renderState(data.state);
+      const added = (data?.state?.audioPool || []).find((a) => a.fileName === data.fileName);
+      if (added) {
+        textEditorDraft.audioId = added.id;
+        textEditorDraft.audioUrl = added.url;
+        textEditorDraft.audioFileName = added.fileName;
+        textEditorDraft.audioTitle = added.title || added.fileName;
+        textEditorDraft.hasAudio = true;
+        syncTextEditorInputsFromDraft();
+        renderTextDock(currentState);
+        scheduleTextPreviewSync();
+      }
+    } catch (err) {
+      console.error('[TextDock] Upload audio failed:', err);
+    } finally {
+      audioFileInput.value = '';
+    }
+  });
+
+  // 匯入 SRT / LRC 字幕時間軸
+  document.getElementById('btnImportTextSubtitle')?.addEventListener('click', () => {
+    subtitleFileInput?.click();
+  });
+
+  subtitleFileInput?.addEventListener('change', async () => {
+    const file = subtitleFileInput.files?.[0];
+    if (!file) return;
+    try {
+      const raw = await file.text();
+      const entries = parseSrtOrLrc(raw);
+      if (entries.length > 0) {
+        textEditorDraft.splitMode = 'newline';
+        textEditorDraft.text = entries.map((e) => e.text).join('\n');
+        textEditorDraft.cues = entries.map((e) => e.time);
+        textEditorDraft.currentPage = 0;
+        textEditorDraft.currentSentence = 0;
+        syncTextEditorInputsFromDraft();
+        renderTextDock(currentState);
+        dispatchAction('LOAD_TEXT_PVW', { textDeck: textEditorDraft });
+      }
+    } finally {
+      subtitleFileInput.value = '';
+    }
+  });
+
+  // 內建 .webm 錄音（支援選擇麥克風 ＋ 邊錄邊打點 ＋ 存入 assets/recordings 退出不刪除）
+  recBtn?.addEventListener('click', async () => {
+    if (!isRecordingActive) {
+      try {
+        const micId = document.getElementById('textMicSelect')?.value || '';
+        const constraints = {
+          audio: micId ? { deviceId: { exact: micId } } : true
+        };
+        recordingStream = await navigator.mediaDevices.getUserMedia(constraints);
+        await refreshMicDeviceList({ force: true });
+        const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+          ? 'audio/webm;codecs=opus'
+          : 'audio/webm';
+        mediaRecorderInstance = new MediaRecorder(recordingStream, { mimeType });
+        recordingChunks = [];
+        activeCueStepIndex = 0;
+        const layout = paginateTextDeck(textEditorDraft);
+        if (layout.sentences.length > 0) {
+          textEditorDraft.cues = new Array(layout.sentences.length).fill(null);
+          textEditorDraft.cues[0] = 0;
+          activeCueStepIndex = layout.sentences.length > 1 ? 1 : 0;
+        }
+
+        mediaRecorderInstance.ondataavailable = (ev) => {
+          if (ev.data && ev.data.size > 0) recordingChunks.push(ev.data);
+        };
+        mediaRecorderInstance.onstop = async () => {
+          const blob = new Blob(recordingChunks, { type: 'audio/webm' });
+          const now = new Date();
+          const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}_${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}`;
+          const baseLabel = (textEditorDraft.title || '現場錄音').replace(/[<>:"/\\|?*\s]+/g, '_').slice(0, 18);
+          const fileName = `${baseLabel}_${stamp}.webm`;
+          try {
+            const res = await fetch(`/api/recordings/upload?filename=${encodeURIComponent(fileName)}`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'audio/webm' },
+              body: blob
+            });
+            const data = await res.json();
+            if (data?.state) renderState(data.state);
+            if (data?.recording) {
+              textEditorDraft.audioId = data.recording.id;
+              textEditorDraft.audioUrl = data.recording.url;
+              textEditorDraft.audioFileName = data.recording.fileName;
+              textEditorDraft.audioTitle = data.recording.title || data.recording.fileName;
+              textEditorDraft.hasAudio = true;
+              syncTextEditorInputsFromDraft();
+              renderTextDock(currentState);
+              if (textEditorDraft.text.trim()) {
+                dispatchAction('LOAD_TEXT_PVW', { textDeck: textEditorDraft });
+              }
+            }
+          } catch (err) {
+            console.error('[TextDock] Recording upload failed:', err);
+          } finally {
+            stopRecordingMeter();
+            recordingStream?.getTracks().forEach((t) => t.stop());
+            recordingStream = null;
+          }
+        };
+
+        mediaRecorderInstance.start(250);
+        isRecordingActive = true;
+        recordingStartedAt = Date.now();
+        startRecordingMeter(recordingStream);
+        recBtn.textContent = '⏹ 停止並存檔';
+        recBtn.classList.remove('btn-rec-idle');
+        recBtn.classList.add('btn-rec-active');
+        if (markCueBtn) markCueBtn.style.display = 'inline-flex';
+        if (recTimerEl) {
+          recTimerEl.textContent = '00:00';
+          recTimerEl.style.display = 'inline-block';
+        }
+        recordingTimerInterval = setInterval(() => {
+          const sec = Math.floor((Date.now() - recordingStartedAt) / 1000);
+          if (recTimerEl) {
+            recTimerEl.textContent = `${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`;
+          }
+        }, 300);
+      } catch (err) {
+        window.alert(`無法啟動麥克風錄音：${err.message || err}`);
+      }
+    } else {
+      isRecordingActive = false;
+      stopRecordingMeter();
+      if (recordingTimerInterval) {
+        clearInterval(recordingTimerInterval);
+        recordingTimerInterval = null;
+      }
+      recBtn.textContent = '🎙️ 開始錄音';
+      recBtn.classList.remove('btn-rec-active');
+      recBtn.classList.add('btn-rec-idle');
+      if (markCueBtn && !isReCueMode) markCueBtn.style.display = 'none';
+      if (recTimerEl) recTimerEl.style.display = 'none';
+      try {
+        mediaRecorderInstance?.stop();
+      } catch {}
+    }
+  });
+
+  // 邊錄音 / 事後補打點按鈕
+  markCueBtn?.addEventListener('click', () => {
+    if (isRecordingActive) {
+      markNextSentenceCue((Date.now() - recordingStartedAt) / 1000);
+    } else if (isReCueMode && cueAudio) {
+      markNextSentenceCue(cueAudio.currentTime || 0);
+    }
+  });
+
+  reCueBtn?.addEventListener('click', () => {
+    isReCueMode = !isReCueMode;
+    if (isReCueMode) {
+      activeCueStepIndex = 0;
+      const layout = paginateTextDeck(textEditorDraft);
+      textEditorDraft.cues = new Array(layout.sentences.length).fill(null);
+      reCueBtn.textContent = '⏹ 結束補打點';
+      reCueBtn.style.background = '#f59e0b';
+      reCueBtn.style.color = '#ffffff';
+      if (markCueBtn) markCueBtn.style.display = 'inline-flex';
+      if (cueAudio) {
+        cueAudio.currentTime = 0;
+        cueAudio.play().catch(() => {});
+      }
+    } else {
+      reCueBtn.textContent = '📍 補打點';
+      reCueBtn.style.background = '';
+      reCueBtn.style.color = '';
+      if (markCueBtn && !isRecordingActive) markCueBtn.style.display = 'none';
+      cueAudio?.pause();
+    }
+  });
+
+  document.getElementById('btnTextClearCues')?.addEventListener('click', () => {
+    const layout = paginateTextDeck(textEditorDraft);
+    textEditorDraft.cues = new Array(layout.sentences.length).fill(null);
+    renderTextDock(currentState);
+    scheduleTextPreviewSync();
+  });
+
+  // 儲存並加入左側流程隊列
+  document.getElementById('btnSaveTextDeck')?.addEventListener('click', async () => {
+    if (!textEditorDraft.text.trim()) {
+      window.alert('請先貼入文字內容再加入左側流程隊列。');
+      return;
+    }
+    try {
+      const res = await fetch('/api/texts/save', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(textEditorDraft)
+      });
+      const data = await res.json();
+      if (data?.textDeck) {
+        textEditorDraft = normalizeTextDeckPayload(data.textDeck);
+        syncTextEditorInputsFromDraft();
+      }
+      if (data?.state) renderState(data.state);
+    } catch (err) {
+      console.error('[TextDock] Save text deck failed:', err);
+    }
+  });
+
+  document.getElementById('btnClearTextDeck')?.addEventListener('click', () => {
+    resetTextEditorDraft();
+  });
+
+  document.getElementById('btnSendTextPvw')?.addEventListener('click', () => {
+    textEditorDraft = normalizeTextDeckPayload(textEditorDraft);
+    dispatchAction('LOAD_TEXT_PVW', { textDeck: textEditorDraft });
+  });
+
+  document.getElementById('btnSendTextPgm')?.addEventListener('click', () => {
+    textEditorDraft = normalizeTextDeckPayload(textEditorDraft);
+    dispatchAction('PLAY_TEXT_PGM', { textDeck: textEditorDraft });
+  });
+
+  // PGM 底部有音檔文字卡控制列
+  document.getElementById('btnPgmTextPrev')?.addEventListener('click', () => {
+    dispatchAction('PGM_PREV');
+  });
+  document.getElementById('btnPgmTextNext')?.addEventListener('click', () => {
+    dispatchAction('PGM_NEXT');
+  });
+  document.getElementById('btnPgmTextPlayPause')?.addEventListener('click', () => {
+    const td = currentState?.activeMedia;
+    if (!td || td.type !== 'text') return;
+    dispatchAction('UPDATE_PGM_TEXT_STATE', { isPlaying: !td.isPlaying });
+  });
+  document.getElementById('btnPgmTextModeToggle')?.addEventListener('click', () => {
+    const td = currentState?.activeMedia;
+    if (!td || td.type !== 'text' || !td.hasAudio) return;
+    const nextMode = td.displayMode === 'focus' ? 'page' : 'focus';
+    dispatchAction('UPDATE_PGM_TEXT_STATE', { displayMode: nextMode });
+  });
+}
+
 // 啟動入口
 window.addEventListener('DOMContentLoaded', () => {
+  initDockTabsSystem();
+  initTextDockSystem();
   bindEvents();
   initPopoutSystem();
   initUpdateSystem();

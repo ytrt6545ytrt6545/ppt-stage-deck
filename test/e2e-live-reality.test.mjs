@@ -342,13 +342,18 @@ test('[Live-Reality-E2E] 真機 PowerPoint COM 雙簡報無縫切換 + 頁內動
     assert.equal(step1Anim, '動畫 1 / 1', '點擊第 1 下「下一頁」必須觸發頁內動畫至 1 / 1');
 
     const stageShotAnim1 = path.join(artifactsDir, 'e2e-screen2-pgm-slide1-anim1.png');
+    // 等待 PowerPoint COM 動畫真正渲染並回傳即時 PrintWindow 快照後再擷取，避免與樂觀狀態廣播競態
+    const pgmLiveSrcBeforeCap = await waitForCondition(async () => {
+      const src = await deskCdp.eval(`document.getElementById('pgmPreviewImg').getAttribute('src') || ''`);
+      return src.includes('_live_pgm.png') ? src : null;
+    }, 5000);
+    assert.ok(pgmLiveSrcBeforeCap.includes('_live_pgm.png'), '主控台 PGM 預覽圖必須同步更新為即時 PrintWindow 動畫畫面');
     const capAnim1 = await appServer.pptEngine.captureStage(stageShotAnim1);
     assert.ok(
       capAnim1.nonBlankSamples > cap1.nonBlankSamples + 20,
       `頁內動畫觸發後第二螢幕文字像素取樣點必須顯著增加 (動畫前=${cap1.nonBlankSamples}, 動畫後=${capAnim1.nonBlankSamples})`
     );
-    const pgmLiveSrc = await deskCdp.eval(`document.getElementById('pgmPreviewImg').getAttribute('src')`);
-    assert.ok(pgmLiveSrc.includes('_live_pgm.png'), '主控台 PGM 預覽圖必須同步更新為即時 PrintWindow 動畫畫面');
+    const pgmLiveSrc = pgmLiveSrcBeforeCap;
 
     await deskCdp.eval(`document.getElementById('btnPgmNext').click()`);
     const step2Page = await waitForCondition(async () => {
@@ -559,6 +564,72 @@ test('[Live-Reality-E2E] 真機 PowerPoint COM 雙簡報無縫切換 + 頁內動
     const shotPptTabPath = path.join(artifactsDir, 'e2e-ppt-stage-deck-ppt-tab.png');
     fs.writeFileSync(shotPptTabPath, Buffer.from(shotPptTab.data, 'base64'));
     assert.equal(fs.existsSync(shotPptTabPath), true);
+
+    // 9. 驗證分頁按需出現與取消出現（預設僅顯示前 2 個、＋ 開啟隱藏分頁、全部隱藏收合喚回列、重新開啟復位）
+    const defaultDockTabs = await deskCdp.eval(`(() => {
+      const visible = [...document.querySelectorAll('#dockTabBar .dock-tab-btn')]
+        .filter((b) => getComputedStyle(b).display !== 'none')
+        .map((b) => b.dataset.dockTab);
+      return visible;
+    })()`);
+    assert.deepEqual(defaultDockTabs, ['player', 'ppt'], '冷啟動預設必須只顯示前 2 個分頁 (player, ppt)');
+
+    // 點擊「＋」開啟「📖 大慈恩手抄稿」
+    await deskCdp.eval(`document.getElementById('btnDockTabAdd').click()`);
+    const amrtfOpened = await waitForCondition(async () => {
+      return await deskCdp.eval(`(() => {
+        const item = document.querySelector('#dockTabAddMenu [data-show-dock-tab="amrtf"]');
+        if (!item) return false;
+        item.click();
+        return getComputedStyle(document.getElementById('dockTabBtnAmrtf')).display !== 'none' &&
+               getComputedStyle(document.getElementById('dockPaneAmrtf')).display !== 'none';
+      })()`);
+    }, 3000);
+    assert.equal(amrtfOpened, true, '透過「＋」選單必須能按需開啟「📖 大慈恩手抄稿」分頁');
+
+    // 依序點擊目前所有可見分頁的「×」全部隱藏 ➔ 驗證進入極細喚回列收合態且雙監視器高度擴大
+    const monitorHeightBeforeCollapse = await deskCdp.eval(`document.querySelector('.master-deck-section').getBoundingClientRect().height`);
+    await deskCdp.eval(`(() => {
+      for (const tabId of ['player', 'ppt', 'amrtf']) {
+        const closeEl = document.querySelector(\`#dockTabBar [data-close-dock-tab="\${tabId}"]\`);
+        if (closeEl) closeEl.click();
+      }
+    })()`);
+    const collapsedState = await waitForCondition(async () => {
+      return await deskCdp.eval(`(() => {
+        const ws = document.getElementById('rightMediaWorkspace');
+        const addBtn = document.getElementById('btnDockTabAdd');
+        const monH = document.querySelector('.master-deck-section').getBoundingClientRect().height;
+        const visibleTabs = [...document.querySelectorAll('#dockTabBar .dock-tab-btn')].filter((b) => getComputedStyle(b).display !== 'none').length;
+        return ws.classList.contains('is-collapsed') && visibleTabs === 0 && addBtn.textContent.includes('開啟分頁')
+          ? { monH, addText: addBtn.textContent, dockH: ws.getBoundingClientRect().height }
+          : null;
+      })()`);
+    }, 3000);
+    assert.ok(collapsedState, '全部隱藏分頁後必須進入 is-collapsed 極細喚回列狀態');
+    assert.ok(collapsedState.monH > monitorHeightBeforeCollapse, `全隱藏收合後上方雙監視器高度必須擴大 (before=${monitorHeightBeforeCollapse}, after=${collapsedState.monH})`);
+    assert.ok(collapsedState.dockH <= 56, `全隱藏極細喚回列高度應 <= 56px，實測 ${collapsedState.dockH}px`);
+
+    const shotCollapsed = await deskCdp.send('Page.captureScreenshot', { format: 'png' });
+    const shotCollapsedPath = path.join(artifactsDir, 'e2e-ppt-stage-deck-tabs-collapsed.png');
+    fs.writeFileSync(shotCollapsedPath, Buffer.from(shotCollapsed.data, 'base64'));
+    assert.equal(fs.existsSync(shotCollapsedPath), true);
+
+    // 從全部隱藏態點擊「＋ 開啟分頁」➔ 選擇「📢 臨時字卡 / 回收桶」➔ 驗證工作塢展開且持久化至 localStorage
+    await deskCdp.eval(`document.getElementById('btnDockTabAdd').click()`);
+    const restoredNotice = await waitForCondition(async () => {
+      return await deskCdp.eval(`(() => {
+        const item = document.querySelector('#dockTabAddMenu [data-show-dock-tab="notice"]');
+        if (!item) return false;
+        item.click();
+        const ws = document.getElementById('rightMediaWorkspace');
+        const stored = JSON.parse(localStorage.getItem('stage_deck_visible_dock_tabs') || 'null');
+        return !ws.classList.contains('is-collapsed') &&
+               getComputedStyle(document.getElementById('dockPaneNotice')).display !== 'none' &&
+               Array.isArray(stored) && stored.length === 1 && stored[0] === 'notice';
+      })()`);
+    }, 3000);
+    assert.equal(restoredNotice, true, '從全隱藏喚回列開啟分頁必須立即展開工作塢並寫入 localStorage');
   } finally {
     if (deskCdp) deskCdp.close();
     if (stageCdp) stageCdp.close();

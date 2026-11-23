@@ -74,6 +74,73 @@
       display: none;
       z-index: 1;
     }
+    #stageTextAudio {
+      position: fixed;
+      display: none;
+      z-index: 1;
+    }
+    #stageTextStage {
+      position: fixed;
+      inset: 0;
+      width: 100vw;
+      height: 100vh;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      z-index: 18;
+    }
+    #stageTextCanvas {
+      width: 1920px;
+      height: 1080px;
+      flex-shrink: 0;
+      transform-origin: center center;
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      align-items: center;
+      padding: 88px 60px;
+      font-family: "Microsoft JhengHei", "Noto Sans TC", "PingFang TC", sans-serif;
+      overflow: hidden;
+    }
+    .stage-text-inner {
+      width: 100%;
+      max-height: 100%;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      overflow: hidden;
+    }
+    .stage-text-card-box {
+      border-radius: 28px;
+      padding: 48px 64px;
+      backdrop-filter: blur(18px);
+      box-shadow: 0 24px 80px rgba(0, 0, 0, 0.45);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+    }
+    .stage-text-sentence {
+      border-radius: 14px;
+      padding: 6px 14px;
+      transition: opacity 0.22s ease, background-color 0.22s ease, transform 0.22s ease;
+      word-break: break-word;
+    }
+    .stage-text-focus-wrap {
+      position: absolute;
+      left: 50%;
+      transform: translateX(-50%);
+      border-radius: 28px;
+      padding: 44px 68px;
+      backdrop-filter: blur(22px);
+      box-shadow: 0 28px 90px rgba(0, 0, 0, 0.55);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      font-weight: 800;
+      word-break: break-word;
+    }
     #blackCurtain {
       position: fixed;
       inset: 0;
@@ -91,17 +158,133 @@
   <img id="stageImage" src="" alt="圖片展示" />
   <video id="stageVideo" playsinline></video>
   <audio id="stageAudio"></audio>
+  <audio id="stageTextAudio" preload="none" playsinline></audio>
+  <div id="stageTextStage"><div id="stageTextCanvas"></div></div>
   <div id="blackCurtain"></div>
 
   <script type="module">
+    import {
+      CANVAS_BASE_WIDTH,
+      CANVAS_BASE_HEIGHT,
+      TEXT_THEMES,
+      paginateTextDeck,
+      findSentenceIndexByTime
+    } from '/core/text-deck-logic.mjs';
+
     const kvImg = document.getElementById('stageKeyVisualImg');
     const slideImg = document.getElementById('stageSlideImg');
     const stageImage = document.getElementById('stageImage');
     const videoEl = document.getElementById('stageVideo');
     const audioEl = document.getElementById('stageAudio');
+    const textAudioEl = document.getElementById('stageTextAudio');
+    const textStageEl = document.getElementById('stageTextStage');
+    const textCanvasEl = document.getElementById('stageTextCanvas');
     const blackCurtain = document.getElementById('blackCurtain');
     let currentVideoUrl = null;
     let currentAudioUrl = null;
+    let currentTextAudioUrl = null;
+    let lastAutoSentenceSynced = -1;
+    let latestStageState = null;
+
+    function fitStageTextCanvas() {
+      if (!textCanvasEl) return;
+      const scale = Math.min(window.innerWidth / CANVAS_BASE_WIDTH, window.innerHeight / CANVAS_BASE_HEIGHT);
+      textCanvasEl.style.transform = `scale(${scale})`;
+    }
+    window.addEventListener('resize', fitStageTextCanvas);
+    fitStageTextCanvas();
+
+    function renderStageTextDeck(textDeck) {
+      if (!textStageEl || !textCanvasEl || !textDeck) return;
+      const theme = TEXT_THEMES[textDeck.theme] || TEXT_THEMES.dark;
+      const layout = paginateTextDeck(textDeck);
+      const isKvOverlay = textDeck.theme === 'kv-overlay';
+      textStageEl.style.backgroundColor = isKvOverlay ? 'transparent' : theme.bg;
+      textCanvasEl.style.backgroundColor = isKvOverlay ? 'transparent' : theme.bg;
+      textCanvasEl.style.color = theme.color;
+      textCanvasEl.innerHTML = '';
+
+      if (textDeck.hasAudio && textDeck.displayMode === 'focus') {
+        const curText = layout.sentences[textDeck.currentSentence] || layout.sentences[0] || textDeck.text || '';
+        const box = document.createElement('div');
+        box.className = 'stage-text-focus-wrap';
+        box.style.width = `${textDeck.contentWidthPct}%`;
+        box.style.bottom = `${textDeck.focusBoxOffsetPct ?? 10}%`;
+        box.style.backgroundColor = isKvOverlay ? theme.cardBg : 'rgba(15, 23, 42, 0.84)';
+        if (textDeck.theme === 'paper') {
+          box.style.backgroundColor = 'rgba(255, 255, 255, 0.92)';
+          box.style.color = theme.color;
+        } else {
+          box.style.color = theme.highlightColor;
+        }
+        box.style.fontSize = `${Math.round(textDeck.fontSize * 1.2)}px`;
+        box.style.lineHeight = String(textDeck.lineHeight);
+        box.textContent = curText;
+        textCanvasEl.appendChild(box);
+      } else {
+        const inner = document.createElement('div');
+        inner.className = isKvOverlay ? 'stage-text-inner stage-text-card-box' : 'stage-text-inner';
+        inner.style.width = `${textDeck.contentWidthPct}%`;
+        inner.style.fontSize = `${textDeck.fontSize}px`;
+        inner.style.lineHeight = String(textDeck.lineHeight);
+        inner.style.textAlign = textDeck.align === 'center' ? 'center' : 'left';
+        inner.style.gap = `${Math.round(textDeck.fontSize * 0.36)}px`;
+        if (isKvOverlay) {
+          inner.style.backgroundColor = theme.cardBg;
+        }
+
+        const page = layout.pages[textDeck.currentPage] || layout.pages[0] || { sentenceIndices: [], sentences: [] };
+        page.sentences.forEach((sent, idx) => {
+          const globalIdx = page.sentenceIndices[idx];
+          const p = document.createElement('div');
+          p.className = 'stage-text-sentence';
+          p.textContent = sent;
+          if (textDeck.hasAudio) {
+            if (globalIdx === textDeck.currentSentence) {
+              p.style.backgroundColor = theme.highlightBg;
+              p.style.color = theme.highlightColor;
+              p.style.fontWeight = '800';
+              p.style.opacity = '1';
+            } else {
+              p.style.opacity = String(theme.dimOpacity);
+            }
+          }
+          inner.appendChild(p);
+        });
+        textCanvasEl.appendChild(inner);
+      }
+      fitStageTextCanvas();
+    }
+
+    textAudioEl.addEventListener('timeupdate', () => {
+      const td = latestStageState?.outputMode === 'text' ? latestStageState?.activeMedia : null;
+      if (!td || td.type !== 'text' || !td.hasAudio || !td.isPlaying || !td.autoFollow) return;
+      const matched = findSentenceIndexByTime(td.cues, textAudioEl.currentTime);
+      if (matched >= 0 && matched !== td.currentSentence && matched !== lastAutoSentenceSynced) {
+        lastAutoSentenceSynced = matched;
+        fetch('/api/action', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'UPDATE_PGM_TEXT_STATE',
+            payload: { currentSentence: matched, audioCurrentTime: textAudioEl.currentTime }
+          })
+        }).catch(() => {});
+      }
+    });
+
+    textAudioEl.addEventListener('ended', () => {
+      const td = latestStageState?.outputMode === 'text' ? latestStageState?.activeMedia : null;
+      if (!td || td.type !== 'text') return;
+      fetch('/api/action', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'UPDATE_PGM_TEXT_STATE',
+          payload: { isPlaying: false, audioCurrentTime: 0 }
+        })
+      }).catch(() => {});
+    });
 
     async function notifyMediaEnded() {
       currentVideoUrl = null;
@@ -121,6 +304,7 @@
 
     function applyStageState(state) {
       if (!state) return;
+      latestStageState = state;
 
       // 1. 黑屏優先
       if (state.isBlackScreen || state.outputMode === 'black') {
@@ -240,6 +424,48 @@
           currentAudioUrl = null;
         }
       }
+
+      // 7. Vox 文字速投全螢幕渲染與綁定音檔跟讀 (outputMode === 'text')
+      const activeText = (state.activeMedia && state.activeMedia.type === 'text') ? state.activeMedia : null;
+      if (state.outputMode === 'text' && activeText) {
+        textStageEl.style.display = 'flex';
+        renderStageTextDeck(activeText);
+        if (activeText.hasAudio && activeText.audioUrl) {
+          if (currentTextAudioUrl !== activeText.audioUrl) {
+            currentTextAudioUrl = activeText.audioUrl;
+            lastAutoSentenceSynced = -1;
+            textAudioEl.preload = 'auto';
+            textAudioEl.src = currentTextAudioUrl;
+            try { textAudioEl.load(); } catch {}
+            textAudioEl.muted = false;
+          }
+          if (Number.isFinite(activeText.audioCurrentTime) && Math.abs(textAudioEl.currentTime - activeText.audioCurrentTime) > 1.5) {
+            try { textAudioEl.currentTime = activeText.audioCurrentTime; } catch {}
+          }
+          if (activeText.isPlaying) {
+            if (textAudioEl.paused) {
+              textAudioEl.play().catch(() => {});
+            }
+          } else {
+            if (!textAudioEl.paused) {
+              textAudioEl.pause();
+            }
+          }
+        } else if (currentTextAudioUrl) {
+          textAudioEl.pause();
+          textAudioEl.removeAttribute('src');
+          currentTextAudioUrl = null;
+        }
+      } else {
+        textStageEl.style.display = 'none';
+        if (currentTextAudioUrl) {
+          textAudioEl.pause();
+          textAudioEl.preload = 'none';
+          textAudioEl.removeAttribute('src');
+          try { textAudioEl.load(); } catch {}
+          currentTextAudioUrl = null;
+        }
+      }
     }
 
     function connectWs() {
@@ -283,9 +509,46 @@
       ).catch(() => {});
     }
 
+    function postAmrtfCommand(command, params = {}) {
+      stageKeyChain = stageKeyChain.then(() =>
+        fetch('/api/amrtf/command', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ command, params })
+        })
+      ).catch(() => {});
+    }
+
     window.addEventListener('keydown', (e) => {
       if (e.ctrlKey || e.altKey || e.metaKey) return;
       const key = e.key;
+      const isAmrtfPgm = latestStageState && latestStageState.outputMode === 'amrtf';
+
+      // 大慈恩手抄稿 PGM 鍵盤路由：空白鍵 ➔ 播放/暫停、左/右方向鍵 ➔ 快退/快進 ±5 秒
+      if (isAmrtfPgm) {
+        if (key === ' ' || key === 'Spacebar') {
+          e.preventDefault();
+          postAmrtfCommand('toggle_play');
+          return;
+        }
+        if (key === 'ArrowLeft') {
+          e.preventDefault();
+          postAmrtfCommand('rewind_5s');
+          return;
+        }
+        if (key === 'ArrowRight') {
+          e.preventDefault();
+          postAmrtfCommand('forward_5s');
+          return;
+        }
+        if (key === '.' || key === 'b' || key === 'B') {
+          e.preventDefault();
+          postStageAction('TOGGLE_BLACK');
+          return;
+        }
+        return;
+      }
+
       if (
         key === 'PageDown' ||
         key === 'ArrowRight' ||

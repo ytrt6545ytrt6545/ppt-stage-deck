@@ -192,6 +192,14 @@ test('[Lock-1E] 音訊獨立「純播放」機制與播控艙背景放音硬鎖�
   assert.ok(appJs.includes('popoutSyncChannel') || appJs.includes('BroadcastChannel'), 'app.js 必須建立跨視窗廣播通道');
   assert.ok(appJs.includes('POPOUT_HELLO') && appJs.includes('POPOUT_GOODBYE'), 'app.js 必須支援子視窗上線與退場廣播');
   assert.ok(appJs.includes('DOCK_ALL_IN'), 'app.js 必須支援一鍵收回全部獨立視窗');
+
+  // 15. (長官最新指令) 多功能工作塢分頁按需顯隱（方案 B：× 關閉、＋ 喚回、允許全隱藏極細喚回列、預設僅顯示前 2 個、localStorage 記憶）
+  assert.ok(indexHtml.includes('id="btnDockTabAdd"'), 'index.html 必須提供 btnDockTabAdd 分頁開啟按鈕');
+  assert.ok(indexHtml.includes('id="dockTabAddMenu"'), 'index.html 必須提供 dockTabAddMenu 分頁按需開啟浮動選單');
+  assert.ok(indexHtml.includes('data-close-dock-tab="player"') && indexHtml.includes('data-close-dock-tab="amrtf"'), 'index.html 每個分頁按鈕必須具備 × 隱藏控制鍵');
+  assert.ok(stylesCss.includes('.right-media-workspace.is-collapsed'), 'styles.css 必須定義全隱藏極細喚回列收合樣式');
+  assert.ok(stylesCss.includes('.dock-tab-add-menu'), 'styles.css 必須定義浮動分頁開啟選單樣式');
+  assert.ok(appJs.includes('/core/dock-tabs-logic.mjs') && appJs.includes('initDockTabsSystem'), 'app.js 必須引用無頭分頁狀態機並初始化分頁按需顯隱');
 });
 
 

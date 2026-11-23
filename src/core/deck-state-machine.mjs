@@ -3,6 +3,8 @@
 // 嚴格遵循 Physical UI/Logic Decoupling Law：物理禁止引用任何瀏覽器 DOM API
 // ============================================================================
 
+import { normalizeTextDeckPayload, paginateTextDeck } from './text-deck-logic.mjs';
+
 export const DECK_ACTIONS = Object.freeze({
   LOAD_PGM: 'LOAD_PGM',
   LOAD_PVW: 'LOAD_PVW',
@@ -30,7 +32,16 @@ export const DECK_ACTIONS = Object.freeze({
   PLAY_MEDIA_PGM: 'PLAY_MEDIA_PGM',
   STOP_MEDIA: 'STOP_MEDIA',
   TOGGLE_PGM_VIDEO: 'TOGGLE_PGM_VIDEO',
-  SEEK_PGM_VIDEO: 'SEEK_PGM_VIDEO'
+  SEEK_PGM_VIDEO: 'SEEK_PGM_VIDEO',
+  // 大慈恩手抄稿 (AMRTF-Desk) 鬆耦合訊號源操作
+  SYNC_AMRTF_STATE: 'SYNC_AMRTF_STATE',
+  LOAD_AMRTF_PVW: 'LOAD_AMRTF_PVW',
+  PLAY_AMRTF_PGM: 'PLAY_AMRTF_PGM',
+  // Vox 文字速投與逐句跟讀操作
+  LOAD_TEXT_PVW: 'LOAD_TEXT_PVW',
+  PLAY_TEXT_PGM: 'PLAY_TEXT_PGM',
+  UPDATE_PGM_TEXT_STATE: 'UPDATE_PGM_TEXT_STATE',
+  UPDATE_PVW_TEXT_STATE: 'UPDATE_PVW_TEXT_STATE'
 });
 
 function toSafeInt(val, fallback) {
@@ -117,6 +128,38 @@ function stepSlotPrev(slot, deck) {
   return slot;
 }
 
+function stepTextMedia(media, delta) {
+  if (!media || media.type !== 'text') return media;
+  const normalized = normalizeTextDeckPayload(media);
+  const layout = paginateTextDeck(normalized);
+  if (normalized.hasAudio && layout.sentences.length > 0) {
+    const nextSent = Math.min(
+      layout.sentences.length - 1,
+      Math.max(0, normalized.currentSentence + delta)
+    );
+    const nextPage = layout.sentenceToPage[nextSent] ?? 0;
+    return {
+      ...normalized,
+      currentSentence: nextSent,
+      currentPage: nextPage,
+      totalPages: layout.totalPages,
+      totalSentences: layout.sentences.length
+    };
+  }
+  const nextPage = Math.min(
+    Math.max(0, layout.totalPages - 1),
+    Math.max(0, normalized.currentPage + delta)
+  );
+  const firstSentOnPage = layout.pages[nextPage]?.sentenceIndices?.[0] ?? 0;
+  return {
+    ...normalized,
+    currentPage: nextPage,
+    currentSentence: firstSentOnPage,
+    totalPages: layout.totalPages,
+    totalSentences: layout.sentences.length
+  };
+}
+
 export class DeckStateMachine {
   constructor(options = {}) {
     const safeOpts = options && typeof options === 'object' ? options : {};
@@ -124,6 +167,7 @@ export class DeckStateMachine {
     const safeVideoPool = clonePool(safeOpts.videoPool);
     const safeImagePool = clonePool(safeOpts.imagePool);
     const safeAudioPool = clonePool(safeOpts.audioPool);
+    const safeTextPool = clonePool(safeOpts.textPool);
     const targetDisplay = safeOpts.targetDisplay || 'DISPLAY2';
     const hasKeyVisual = typeof safeOpts.keyVisualUrl === 'string' && safeOpts.keyVisualUrl;
 
@@ -148,19 +192,39 @@ export class DeckStateMachine {
 
     this.state = {
       targetDisplay,
-      outputMode: defaultOutputMode, // 'empty' | 'ppt' | 'video' | 'image' | 'audio' | 'black' | 'kv'
+      outputMode: defaultOutputMode, // 'empty' | 'ppt' | 'video' | 'image' | 'audio' | 'amrtf' | 'black' | 'kv'
       isBlackScreen: false,
       keyVisualUrl: hasKeyVisual ? safeOpts.keyVisualUrl : null,
       pptPool: safePptPool,
       videoPool: safeVideoPool,
       imagePool: safeImagePool,
       audioPool: safeAudioPool,
+      textPool: safeTextPool,
       pgm: initialPgm,
       pvw: initialPvw,
       pvwVideo: null, // { id, type, fileName, title, url, currentTime, isPlaying, muted: true }
-      pvwMedia: null, // 萬能媒體預覽：{ type: 'video'|'image'|'audio', id, title, url, ... }
+      pvwMedia: null, // 萬能媒體預覽：{ type: 'video'|'image'|'audio'|'amrtf', id, title, url, ... }
       activeVideo: null,
-      activeMedia: null, // 萬能媒體 PGM 播出：{ type: 'video'|'image'|'audio', id, title, url, ... }
+      activeMedia: null, // 萬能媒體 PGM 播出：{ type: 'video'|'image'|'audio'|'amrtf', id, title, url, ... }
+      amrtf: {
+        connected: false,
+        screenConnected: false,
+        lessonNumber: '',
+        lessonTitle: '大慈恩手抄稿 (AMRTF)',
+        isPlaying: false,
+        currentTime: 0,
+        currentTimeStr: '00:00',
+        duration: 0,
+        totalTimeStr: '00:00',
+        playbackRate: 1.0,
+        theme: 'dark',
+        scrollMode: 1,
+        scrollModeLabel: '持續',
+        speechMode: true,
+        currentSubtitle: '',
+        deskUrl: safeOpts.amrtfDeskUrl || 'http://127.0.0.1:9998/desk',
+        updatedAt: 0
+      },
       updatedAt: Date.now()
     };
   }
@@ -197,6 +261,13 @@ export class DeckStateMachine {
     ) || null;
   }
 
+  findText(textId) {
+    if (!textId) return null;
+    return (this.state.textPool || []).find(
+      (t) => t.id === textId || t.fileName === textId
+    ) || null;
+  }
+
   findMedia(mediaId, type = null) {
     if (!mediaId) return null;
     if (type === 'ppt' || !type) {
@@ -214,6 +285,10 @@ export class DeckStateMachine {
     if (type === 'audio' || !type) {
       const a = this.findAudio(mediaId);
       if (a) return { ...a, mediaType: 'audio' };
+    }
+    if (type === 'text' || !type) {
+      const tx = this.findText(mediaId);
+      if (tx) return { ...tx, mediaType: 'text' };
     }
     return null;
   }
@@ -243,6 +318,9 @@ export class DeckStateMachine {
     }
     if (Array.isArray(safePools.audioPool)) {
       this.state.audioPool = clonePool(safePools.audioPool);
+    }
+    if (Array.isArray(safePools.textPool)) {
+      this.state.textPool = clonePool(safePools.textPool);
     }
     this.state.updatedAt = Date.now();
     return this.getState();
@@ -339,16 +417,42 @@ export class DeckStateMachine {
 
       case DECK_ACTIONS.LOAD_MEDIA_PVW: {
         const { mediaId, type, currentTime = 0, isPlaying = false } = safePayload;
+        if (type === 'amrtf' || mediaId === 'amrtf-desk') {
+          if (this.state.outputMode === 'amrtf' || (this.state.activeMedia && this.state.activeMedia.type === 'amrtf')) {
+            console.log('[DeckStateMachine] 互斥防禦：大慈恩手抄稿正在 PGM 播出中，拒絕重複送入 PVW。');
+            break;
+          }
+          const amrtf = this.state.amrtf || {};
+          this.state.pvwMedia = {
+            id: 'amrtf-desk',
+            type: 'amrtf',
+            fileName: 'amrtf-desk',
+            title: amrtf.lessonNumber ? `大慈恩手抄稿 · 第 ${amrtf.lessonNumber} 講` : '大慈恩手抄稿 (AMRTF)',
+            url: amrtf.deskUrl || 'http://127.0.0.1:9998/desk'
+          };
+          this.state.pvwVideo = null;
+          this.state.pvw = buildSlotState(null);
+          break;
+        }
         const media = this.findMedia(mediaId, type);
         if (media) {
           if (media.mediaType === 'ppt') {
             this.state.pvw = buildSlotState(media, 1, 0);
             this.state.pvwVideo = null;
             this.state.pvwMedia = null;
+          } else if (media.mediaType === 'text') {
+            const normalizedText = normalizeTextDeckPayload({
+              ...media,
+              isPlaying: false,
+              audioCurrentTime: 0
+            });
+            this.state.pvwMedia = normalizedText;
+            this.state.pvwVideo = null;
+            this.state.pvw = buildSlotState(null);
           } else {
             // 廣播級互斥鐵律：若該素材正在 PGM 播出中，禁止在 PVW 槽位重複啟動播放實體，防止雙重播放與時間爭搶！
             const isPgmPlaying = (this.state.activeVideo && (this.state.activeVideo.id === media.id || this.state.activeVideo.fileName === media.fileName)) ||
-                                 (this.state.activeMedia && (this.state.activeMedia.id === media.id || this.state.activeMedia.fileName === media.fileName));
+              (this.state.activeMedia && (this.state.activeMedia.id === media.id || this.state.activeMedia.fileName === media.fileName));
             if (isPgmPlaying) {
               console.log(`[DeckStateMachine] 互斥防禦：素材 ${media.fileName || media.id} 正在 PGM 播出中，拒絕送入 PVW 重複播放。`);
               break;
@@ -377,6 +481,23 @@ export class DeckStateMachine {
 
       case DECK_ACTIONS.PLAY_MEDIA_PGM: {
         const { mediaId, type, startTime = 0 } = safePayload;
+        if (type === 'amrtf' || mediaId === 'amrtf-desk') {
+          if (this.state.pvwMedia && this.state.pvwMedia.type === 'amrtf') {
+            this.state.pvwMedia = null;
+          }
+          const amrtf = this.state.amrtf || {};
+          this.state.activeVideo = null;
+          this.state.activeMedia = {
+            id: 'amrtf-desk',
+            type: 'amrtf',
+            fileName: 'amrtf-desk',
+            title: amrtf.lessonNumber ? `大慈恩手抄稿 · 第 ${amrtf.lessonNumber} 講` : '大慈恩手抄稿 (AMRTF)',
+            url: amrtf.deskUrl || 'http://127.0.0.1:9998/desk'
+          };
+          this.state.isBlackScreen = false;
+          this.state.outputMode = 'amrtf';
+          break;
+        }
         const media = this.findMedia(mediaId, type);
         if (media) {
           // 廣播級互斥鐵律：若該素材原先正在 PVW 預覽，登上 PGM 後自動清空 PVW！
@@ -437,6 +558,17 @@ export class DeckStateMachine {
             this.state.activeMedia = aObj;
             this.state.isBlackScreen = false;
             this.state.outputMode = 'audio';
+          } else if (media.mediaType === 'text') {
+            // 長官鐵律：文字卡上 PGM 時，若有音檔一律就緒待命 (isPlaying: false)，等導播按播放鍵才播
+            const normalizedText = normalizeTextDeckPayload({
+              ...media,
+              isPlaying: false,
+              audioCurrentTime: 0
+            });
+            this.state.activeVideo = null;
+            this.state.activeMedia = normalizedText;
+            this.state.isBlackScreen = false;
+            this.state.outputMode = 'text';
           }
         }
         break;
@@ -543,6 +675,26 @@ export class DeckStateMachine {
             this.state.activeMedia = newActiveAudio;
             this.state.activeVideo = null;
             this.state.outputMode = 'audio';
+          } else if (m.type === 'amrtf') {
+            const amrtf = this.state.amrtf || {};
+            this.state.activeMedia = {
+              id: 'amrtf-desk',
+              type: 'amrtf',
+              fileName: 'amrtf-desk',
+              title: amrtf.lessonNumber ? `大慈恩手抄稿 · 第 ${amrtf.lessonNumber} 講` : (m.title || '大慈恩手抄稿 (AMRTF)'),
+              url: amrtf.deskUrl || m.url || 'http://127.0.0.1:9998/desk'
+            };
+            this.state.activeVideo = null;
+            this.state.outputMode = 'amrtf';
+          } else if (m.type === 'text') {
+            // 長官鐵律：文字卡 CUT 上 PGM 時，若有音檔一律就緒待命 (isPlaying: false)
+            this.state.activeMedia = normalizeTextDeckPayload({
+              ...m,
+              isPlaying: false,
+              audioCurrentTime: 0
+            });
+            this.state.activeVideo = null;
+            this.state.outputMode = 'text';
           }
         } else if (oldPvw.deckId) {
           // 原 PVW 是 PPT (透過 buildSlotState 重建標準預覽圖 URL，後續若 COM 視窗可見再升級為 livePreviewUrl)
@@ -611,6 +763,26 @@ export class DeckStateMachine {
           this.state.pvwMedia = newPvwAudio;
           this.state.pvwVideo = null;
           this.state.pvw = buildSlotState(null);
+        } else if (oldOutputMode === 'amrtf' && oldActiveMedia) {
+          // 原 PGM 是大慈恩手抄稿：退回 PVW 待命（同時由 server.mjs 聲音互鎖自動暫停手抄稿音訊）
+          const amrtf = this.state.amrtf || {};
+          this.state.pvwMedia = {
+            id: 'amrtf-desk',
+            type: 'amrtf',
+            fileName: 'amrtf-desk',
+            title: amrtf.lessonNumber ? `大慈恩手抄稿 · 第 ${amrtf.lessonNumber} 講` : (oldActiveMedia.title || '大慈恩手抄稿 (AMRTF)'),
+            url: amrtf.deskUrl || oldActiveMedia.url || 'http://127.0.0.1:9998/desk'
+          };
+          this.state.pvwVideo = null;
+          this.state.pvw = buildSlotState(null);
+        } else if (oldOutputMode === 'text' && oldActiveMedia) {
+          // 原 PGM 是文字速投卡：退回 PVW 待命（強制停止播放音檔）
+          this.state.pvwMedia = normalizeTextDeckPayload({
+            ...oldActiveMedia,
+            isPlaying: false
+          });
+          this.state.pvwVideo = null;
+          this.state.pvw = buildSlotState(null);
         } else if (oldPgm.deckId) {
           // 原 PGM 是 PPT：退回 PVW (必須透過 buildSlotState 重建標準預覽圖 URL，嚴禁直接繼承舊的 _live_pgm.png 避免被非 PPT 模式隱藏後的黑屏覆蓋！)
           const pvwDeck = this.findDeck(oldPgm.deckId);
@@ -633,6 +805,11 @@ export class DeckStateMachine {
       }
 
       case DECK_ACTIONS.PGM_NEXT: {
+        if (this.state.outputMode === 'text' && this.state.activeMedia?.type === 'text') {
+          this.state.activeMedia = stepTextMedia(this.state.activeMedia, 1);
+          this.state.isBlackScreen = false;
+          break;
+        }
         const deck = this.findDeck(this.state.pgm.deckId);
         this.state.pgm = stepSlotNext(this.state.pgm, deck);
         this.state.isBlackScreen = false;
@@ -641,6 +818,11 @@ export class DeckStateMachine {
       }
 
       case DECK_ACTIONS.PGM_PREV: {
+        if (this.state.outputMode === 'text' && this.state.activeMedia?.type === 'text') {
+          this.state.activeMedia = stepTextMedia(this.state.activeMedia, -1);
+          this.state.isBlackScreen = false;
+          break;
+        }
         const deck = this.findDeck(this.state.pgm.deckId);
         this.state.pgm = stepSlotPrev(this.state.pgm, deck);
         this.state.isBlackScreen = false;
@@ -649,6 +831,19 @@ export class DeckStateMachine {
       }
 
       case DECK_ACTIONS.PGM_GOTO: {
+        if (this.state.outputMode === 'text' && this.state.activeMedia?.type === 'text') {
+          const patch = {};
+          if (safePayload.page !== undefined) patch.currentPage = toSafeInt(safePayload.page, 0);
+          if (safePayload.sentence !== undefined) {
+            const layout = paginateTextDeck(this.state.activeMedia);
+            const sIdx = Math.min(Math.max(0, toSafeInt(safePayload.sentence, 0)), Math.max(0, layout.sentences.length - 1));
+            patch.currentSentence = sIdx;
+            patch.currentPage = layout.sentenceToPage[sIdx] ?? 0;
+          }
+          this.state.activeMedia = normalizeTextDeckPayload({ ...this.state.activeMedia, ...patch });
+          this.state.isBlackScreen = false;
+          break;
+        }
         const deck = this.findDeck(this.state.pgm.deckId);
         if (deck) {
           this.state.pgm = buildSlotState(deck, toSafeInt(safePayload.slide, 1), 0);
@@ -659,18 +854,38 @@ export class DeckStateMachine {
       }
 
       case DECK_ACTIONS.PVW_NEXT: {
+        if (this.state.pvwMedia?.type === 'text') {
+          this.state.pvwMedia = stepTextMedia(this.state.pvwMedia, 1);
+          break;
+        }
         const deck = this.findDeck(this.state.pvw.deckId);
         this.state.pvw = stepSlotNext(this.state.pvw, deck);
         break;
       }
 
       case DECK_ACTIONS.PVW_PREV: {
+        if (this.state.pvwMedia?.type === 'text') {
+          this.state.pvwMedia = stepTextMedia(this.state.pvwMedia, -1);
+          break;
+        }
         const deck = this.findDeck(this.state.pvw.deckId);
         this.state.pvw = stepSlotPrev(this.state.pvw, deck);
         break;
       }
 
       case DECK_ACTIONS.PVW_GOTO: {
+        if (this.state.pvwMedia?.type === 'text') {
+          const patch = {};
+          if (safePayload.page !== undefined) patch.currentPage = toSafeInt(safePayload.page, 0);
+          if (safePayload.sentence !== undefined) {
+            const layout = paginateTextDeck(this.state.pvwMedia);
+            const sIdx = Math.min(Math.max(0, toSafeInt(safePayload.sentence, 0)), Math.max(0, layout.sentences.length - 1));
+            patch.currentSentence = sIdx;
+            patch.currentPage = layout.sentenceToPage[sIdx] ?? 0;
+          }
+          this.state.pvwMedia = normalizeTextDeckPayload({ ...this.state.pvwMedia, ...patch });
+          break;
+        }
         const deck = this.findDeck(this.state.pvw.deckId);
         if (deck) {
           this.state.pvw = buildSlotState(deck, toSafeInt(safePayload.slide, 1), 0);
@@ -796,8 +1011,133 @@ export class DeckStateMachine {
         break;
       }
 
+      case DECK_ACTIONS.SYNC_AMRTF_STATE: {
+        const prev = this.state.amrtf || {};
+        this.state.amrtf = {
+          ...prev,
+          ...safePayload,
+          updatedAt: Date.now()
+        };
+        const dynamicTitle = this.state.amrtf.lessonNumber
+          ? `大慈恩手抄稿 · 第 ${this.state.amrtf.lessonNumber} 講`
+          : '大慈恩手抄稿 (AMRTF)';
+        if (this.state.activeMedia && this.state.activeMedia.type === 'amrtf') {
+          this.state.activeMedia.title = dynamicTitle;
+        }
+        if (this.state.pvwMedia && this.state.pvwMedia.type === 'amrtf') {
+          this.state.pvwMedia.title = dynamicTitle;
+        }
+        break;
+      }
+
+      case DECK_ACTIONS.LOAD_AMRTF_PVW: {
+        if (this.state.outputMode === 'amrtf' || (this.state.activeMedia && this.state.activeMedia.type === 'amrtf')) {
+          break;
+        }
+        const amrtf = this.state.amrtf || {};
+        this.state.pvwMedia = {
+          id: 'amrtf-desk',
+          type: 'amrtf',
+          fileName: 'amrtf-desk',
+          title: amrtf.lessonNumber ? `大慈恩手抄稿 · 第 ${amrtf.lessonNumber} 講` : '大慈恩手抄稿 (AMRTF)',
+          url: amrtf.deskUrl || 'http://127.0.0.1:9998/desk'
+        };
+        this.state.pvwVideo = null;
+        this.state.pvw = buildSlotState(null);
+        break;
+      }
+
+      case DECK_ACTIONS.PLAY_AMRTF_PGM: {
+        if (this.state.pvwMedia && this.state.pvwMedia.type === 'amrtf') {
+          this.state.pvwMedia = null;
+        }
+        const amrtf = this.state.amrtf || {};
+        this.state.activeVideo = null;
+        this.state.activeMedia = {
+          id: 'amrtf-desk',
+          type: 'amrtf',
+          fileName: 'amrtf-desk',
+          title: amrtf.lessonNumber ? `大慈恩手抄稿 · 第 ${amrtf.lessonNumber} 講` : '大慈恩手抄稿 (AMRTF)',
+          url: amrtf.deskUrl || 'http://127.0.0.1:9998/desk'
+        };
+        this.state.isBlackScreen = false;
+        this.state.outputMode = 'amrtf';
+        break;
+      }
+
+      case DECK_ACTIONS.LOAD_TEXT_PVW: {
+        const source = safePayload.textDeck && typeof safePayload.textDeck === 'object'
+          ? safePayload.textDeck
+          : (safePayload.textId ? this.findText(safePayload.textId) : safePayload);
+        if (source) {
+          const normalized = normalizeTextDeckPayload({
+            ...source,
+            isPlaying: false
+          });
+          this.state.pvwMedia = normalized;
+          this.state.pvwVideo = null;
+          this.state.pvw = buildSlotState(null);
+        }
+        break;
+      }
+
+      case DECK_ACTIONS.PLAY_TEXT_PGM: {
+        const source = safePayload.textDeck && typeof safePayload.textDeck === 'object'
+          ? safePayload.textDeck
+          : (safePayload.textId ? this.findText(safePayload.textId) : safePayload);
+        if (source) {
+          const normalized = normalizeTextDeckPayload({
+            ...source,
+            isPlaying: false, // 長官鐵律：就緒待命，等導播按播放鍵才播
+            audioCurrentTime: 0
+          });
+          if (this.state.pvwMedia?.type === 'text' && this.state.pvwMedia.id === normalized.id) {
+            this.state.pvwMedia = null;
+          }
+          this.state.activeVideo = null;
+          this.state.activeMedia = normalized;
+          this.state.isBlackScreen = false;
+          this.state.outputMode = 'text';
+        }
+        break;
+      }
+
+      case DECK_ACTIONS.UPDATE_PGM_TEXT_STATE: {
+        if (this.state.outputMode === 'text' && this.state.activeMedia?.type === 'text') {
+          const patch = { ...safePayload };
+          if (patch.currentSentence !== undefined && patch.currentPage === undefined) {
+            const layout = paginateTextDeck({ ...this.state.activeMedia, ...patch });
+            const sIdx = Math.min(Math.max(0, toSafeInt(patch.currentSentence, 0)), Math.max(0, layout.sentences.length - 1));
+            patch.currentSentence = sIdx;
+            patch.currentPage = layout.sentenceToPage[sIdx] ?? 0;
+          }
+          this.state.activeMedia = normalizeTextDeckPayload({
+            ...this.state.activeMedia,
+            ...patch
+          });
+        }
+        break;
+      }
+
+      case DECK_ACTIONS.UPDATE_PVW_TEXT_STATE: {
+        if (this.state.pvwMedia?.type === 'text') {
+          const patch = { ...safePayload };
+          if (patch.currentSentence !== undefined && patch.currentPage === undefined) {
+            const layout = paginateTextDeck({ ...this.state.pvwMedia, ...patch });
+            const sIdx = Math.min(Math.max(0, toSafeInt(patch.currentSentence, 0)), Math.max(0, layout.sentences.length - 1));
+            patch.currentSentence = sIdx;
+            patch.currentPage = layout.sentenceToPage[sIdx] ?? 0;
+          }
+          this.state.pvwMedia = normalizeTextDeckPayload({
+            ...this.state.pvwMedia,
+            ...patch
+          });
+        }
+        break;
+      }
+
       case DECK_ACTIONS.REFRESH_POOLS: {
-        if (safePayload.pptPool || safePayload.videoPool || safePayload.imagePool || safePayload.audioPool) {
+        if (safePayload.pptPool || safePayload.videoPool || safePayload.imagePool || safePayload.audioPool || safePayload.textPool) {
           this.setPools(safePayload);
         }
         break;
