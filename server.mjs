@@ -1414,6 +1414,53 @@ export async function createPptStageServer({
   };
 }
 
+export function ensureDeskProfileMicPermission(profileDir, originUrl) {
+  if (!profileDir || !originUrl) return false;
+  try {
+    const defaultDir = path.join(profileDir, 'Default');
+    fs.mkdirSync(defaultDir, { recursive: true });
+    const prefPath = path.join(defaultDir, 'Preferences');
+    let prefs = {};
+    if (fs.existsSync(prefPath)) {
+      try {
+        prefs = JSON.parse(fs.readFileSync(prefPath, 'utf8'));
+      } catch {
+        prefs = {};
+      }
+    }
+    if (!prefs || typeof prefs !== 'object') prefs = {};
+    if (!prefs.profile || typeof prefs.profile !== 'object') prefs.profile = {};
+    if (!prefs.profile.content_settings || typeof prefs.profile.content_settings !== 'object') {
+      prefs.profile.content_settings = {};
+    }
+    if (!prefs.profile.content_settings.exceptions || typeof prefs.profile.content_settings.exceptions !== 'object') {
+      prefs.profile.content_settings.exceptions = {};
+    }
+    if (!prefs.profile.content_settings.exceptions.media_stream_mic || typeof prefs.profile.content_settings.exceptions.media_stream_mic !== 'object') {
+      prefs.profile.content_settings.exceptions.media_stream_mic = {};
+    }
+
+    // Chromium Windows FILETIME (microseconds since 1601-01-01)
+    const chromiumNow = String((Date.now() + 11644473600000) * 1000);
+    const cleanOrigin = String(originUrl).replace(/\/+$/, '');
+    const originsToAllow = [cleanOrigin];
+    if (cleanOrigin.includes('127.0.0.1')) {
+      originsToAllow.push(cleanOrigin.replace('127.0.0.1', 'localhost'));
+    }
+    for (const orig of originsToAllow) {
+      prefs.profile.content_settings.exceptions.media_stream_mic[`${orig},*`] = {
+        last_modified: chromiumNow,
+        setting: 1
+      };
+    }
+
+    fs.writeFileSync(prefPath, JSON.stringify(prefs, null, 2), 'utf8');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function findBrowserExe() {
   const candidates = [
     'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
@@ -1457,7 +1504,8 @@ if (process.argv[1] && path.resolve(process.argv[1]).toLowerCase() === __filenam
           `http://127.0.0.1:${boundPort}/stage`
         ], { detached: true, stdio: 'ignore' }).unref();
 
-        // 2. 於第一螢幕開啟主控台
+        // 2. 於第一螢幕開啟主控台（啟動前自動為本機獨立 Profile 放行麥克風權限，避免無網址列 --app 視窗遭 Permission denied）
+        ensureDeskProfileMicPermission(deskProfileDir, `http://127.0.0.1:${boundPort}`);
         spawn(browser, [
           `--user-data-dir=${deskProfileDir}`,
           `--app=http://127.0.0.1:${boundPort}`,

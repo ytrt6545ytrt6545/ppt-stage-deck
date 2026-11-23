@@ -4000,6 +4000,22 @@ function startRecordingMeter(stream) {
   }
 }
 
+function formatMicPermissionError(err) {
+  const msg = String(err?.message || err || '');
+  if (err?.name === 'NotAllowedError' || /permission denied|notallowederror/i.test(msg)) {
+    return (
+      '無法取得麥克風權限（Permission denied）。\n\n' +
+      '請檢查以下兩項：\n' +
+      '1. Windows「設定 ➔ 隱私權與安全性 ➔ 麥克風」是否已開啟「允許傳統型應用程式存取您的麥克風」；\n' +
+      '2. 若使用主控台獨立視窗，請關閉後重新啟動 PPT Stage Deck 以自動套用本機麥克風授權。'
+    );
+  }
+  if (err?.name === 'NotFoundError' || err?.name === 'DevicesNotFoundError') {
+    return '找不到可用的麥克風裝置，請確認麥克風已接妥並點擊【🔄】重新偵測。';
+  }
+  return `無法啟動麥克風錄音：${msg}`;
+}
+
 async function refreshMicDeviceList({ force = false, requestPermission = false } = {}) {
   const micSelect = document.getElementById('textMicSelect');
   if (!micSelect || !navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
@@ -4008,6 +4024,9 @@ async function refreshMicDeviceList({ force = false, requestPermission = false }
       let tempStream = null;
       try {
         tempStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      } catch (permErr) {
+        window.alert(formatMicPermissionError(permErr));
+        return;
       } finally {
         tempStream?.getTracks().forEach((t) => t.stop());
       }
@@ -4362,7 +4381,7 @@ function initTextDockSystem() {
           }
         }, 300);
       } catch (err) {
-        window.alert(`無法啟動麥克風錄音：${err.message || err}`);
+        window.alert(formatMicPermissionError(err));
       }
     } else {
       isRecordingActive = false;

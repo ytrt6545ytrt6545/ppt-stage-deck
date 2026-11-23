@@ -15,7 +15,7 @@ import {
   normalizeTextDeckPayload
 } from '../src/core/text-deck-logic.mjs';
 import { DeckStateMachine, DECK_ACTIONS } from '../src/core/deck-state-machine.mjs';
-import { createPptStageServer } from '../server.mjs';
+import { createPptStageServer, ensureDeskProfileMicPermission } from '../server.mjs';
 
 test('[TextDeck-1] 智慧標點斷句 vs 換行斷句與自動分頁字級連動', () => {
   const sample = '第一句法音清淨。第二句智慧如海！第三句究竟圓滿？\n第四段獨立成句';
@@ -345,4 +345,30 @@ test('[TextDeck-6] 前端錄音體驗硬鎖：麥克風真實名稱簽章刷新�
   assert.ok(appJs.includes('lastEnumeratedMicsSignature') && appJs.includes('requestPermission'), 'app.js 必須以 deviceId+label 簽章刷新麥克風真實名稱');
   assert.ok(appJs.includes('startRecordingMeter') && appJs.includes('stopRecordingMeter'), 'app.js 必須實作即時音量監測條與完整銷毀');
   assert.ok(appJs.includes('/api/recordings/rename'), 'app.js 必須串接錄音重新命名 API');
+  assert.ok(appJs.includes('formatMicPermissionError'), 'app.js 必須具備麥克風權限失敗中文排解引導');
+});
+
+test('[TextDeck-7] 主控台獨立 Profile 麥克風預授權 (ensureDeskProfileMicPermission)：自動寫入 ALLOW 且覆蓋既有封鎖紀錄', () => {
+  const tmpProfile = fs.mkdtempSync(path.join(os.tmpdir(), 'ppt-stage-mic-pref-'));
+  try {
+    const ok1 = ensureDeskProfileMicPermission(tmpProfile, 'http://127.0.0.1:8890');
+    assert.equal(ok1, true);
+    const prefPath = path.join(tmpProfile, 'Default', 'Preferences');
+    const prefs1 = JSON.parse(fs.readFileSync(prefPath, 'utf8'));
+    assert.equal(prefs1.profile.content_settings.exceptions.media_stream_mic['http://127.0.0.1:8890,*'].setting, 1);
+    assert.equal(prefs1.profile.content_settings.exceptions.media_stream_mic['http://localhost:8890,*'].setting, 1);
+
+    // 模擬先前曾遭封鎖 (setting: 2) 且保留其他無關設定
+    prefs1.customFlag = 'keep-me';
+    prefs1.profile.content_settings.exceptions.media_stream_mic['http://127.0.0.1:8890,*'].setting = 2;
+    fs.writeFileSync(prefPath, JSON.stringify(prefs1), 'utf8');
+
+    const ok2 = ensureDeskProfileMicPermission(tmpProfile, 'http://127.0.0.1:8890');
+    assert.equal(ok2, true);
+    const prefs2 = JSON.parse(fs.readFileSync(prefPath, 'utf8'));
+    assert.equal(prefs2.customFlag, 'keep-me', '既有其他瀏覽器偏好設定必須完整保留');
+    assert.equal(prefs2.profile.content_settings.exceptions.media_stream_mic['http://127.0.0.1:8890,*'].setting, 1, '既有封鎖紀錄應自動重設為允許 (1)');
+  } finally {
+    fs.rmSync(tmpProfile, { recursive: true, force: true });
+  }
 });

@@ -1,5 +1,17 @@
 # PPT Stage Deck - 開發與踩坑日誌 (DEVLOG)
 
+## [v1.0.43] - 2026-11-23 (主控台獨立 `--app` 視窗麥克風 Permission denied 根治 ＋ 本機 Profile 預授權 ＋ 中文排解引導 ＋ 48/48 全綠)
+### 需求與實裝落地
+1. **【長官回報】主控台獨立視窗點「開始錄音」跳 `127.0.0.1:8890 顯示 無法啟動麥克風錄音：Permission denied`**：
+   - **根因**：主控台以獨立暫存 Profile（`%TEMP%\ppt-stage-deck-desk-profile`）搭配無網址列的 `--app=http://127.0.0.1:8890` 開啟，若先前被封鎖或未放行，畫面上沒有網址列鎖頭可改回允許。
+   - **雙重根治**：
+     - [server.mjs](file:///d:/AI-made/projects/ppt-stage-deck/server.mjs) 新增 `ensureDeskProfileMicPermission()`：每次啟動主控台視窗前，自動於獨立 Profile 之 `Default/Preferences` 為 `http://127.0.0.1:${boundPort}` 與 `http://localhost:${boundPort}` 寫入 `media_stream_mic` 允許（`setting: 1`），並自動覆蓋既有封鎖紀錄（`setting: 2`）；
+     - [app.js](file:///d:/AI-made/projects/ppt-stage-deck/public/app.js) 新增 `formatMicPermissionError()`：遭遇 `NotAllowedError` / `NotFoundError` 時提供明確繁體中文排解指引（包含 Windows 麥克風隱私權設定檢查）。
+2. **測試鎖定與驗收**：
+   - 於 [text-deck.test.mjs](file:///d:/AI-made/projects/ppt-stage-deck/test/text-deck.test.mjs) 新增 `[TextDeck-7]` 驗證獨立 Profile 麥克風預授權寫入與封鎖覆蓋；
+   - 專案標準指令 `npm test`：**48/48 測試 100% 全數通過（Exit Code 0）**！
+
+
 ## [v1.0.42] - 2026-11-23 (長官指令大落地 · 「文字速投 ＋ 內建錄音」完整收尾：麥克風真實名稱簽章刷新 ＋ 即時音量條 VU Meter ＋ 錄音改名與一鍵下載 ＋ 47/47 全綠封版)
 ### 需求與實裝落地
 1. **【長官指令】「請開始製作 1. 修正麥克風真實名稱刷新 2. 補完錄音體驗（音量監測條、改名與匯出下載） 3. 全套 `npm test` 驗收、DEVLOG 與 Commit 封版」**：
