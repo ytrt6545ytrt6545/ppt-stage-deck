@@ -167,6 +167,8 @@ export function togglePurePlayAudio(audioItem, startTime = null) {
   syncMediaDock(currentState);
 }
 
+let latestAppliedStateRev = 0;
+
 export async function dispatchAction(action, payload = {}) {
   try {
     const res = await fetch('/api/action', {
@@ -176,6 +178,12 @@ export async function dispatchAction(action, payload = {}) {
     });
     const data = await res.json();
     if (data && data.state) {
+      if (Number.isFinite(data.rev)) {
+        if (data.rev < latestAppliedStateRev) {
+          return data;
+        }
+        latestAppliedStateRev = data.rev;
+      }
       renderState(data.state);
     }
     return data;
@@ -1820,6 +1828,7 @@ export function renderState(state) {
   renderLamrimDock(state);
   renderOverlayMonitorCanvas('pvw', state);
   renderOverlayMonitorCanvas('pgm', state);
+  syncDskLiveTicker(state);
   renderDskHeaderPills('pvw', state);
   renderDskHeaderPills('pgm', state);
   renderOverlayDock(state);
@@ -3022,16 +3031,22 @@ function bindEvents() {
   } catch (e) { }
   applyUiScale(initialScale);
 
-  // 頂部非阻斷「⚙️ 顯示與主視覺」Popover 收納切換
+  // 頂部非阻斷「⚙️ 顯示與主視覺」與「🩺 系統資源健檢」Popover 收納切換
   const btnDisplayToggle = document.getElementById('btnDisplaySettingsToggle');
   const displayPopover = document.getElementById('displaySettingsPopover');
   const displayWrap = document.getElementById('displaySettingsWrap');
+  const healthPopoverEl = document.getElementById('systemHealthPopover');
+  const btnHealthToggleEl = document.getElementById('btnSystemHealthPill');
   if (btnDisplayToggle && displayPopover && displayWrap) {
     btnDisplayToggle.addEventListener('click', (e) => {
       e.stopPropagation();
       const isOpen = displayPopover.style.display !== 'none';
       displayPopover.style.display = isOpen ? 'none' : 'flex';
       btnDisplayToggle.setAttribute('aria-expanded', String(!isOpen));
+      if (!isOpen && healthPopoverEl && btnHealthToggleEl) {
+        healthPopoverEl.style.display = 'none';
+        btnHealthToggleEl.setAttribute('aria-expanded', 'false');
+      }
     });
     document.addEventListener('click', (e) => {
       if (displayPopover.style.display !== 'none' && !displayWrap.contains(e.target)) {
@@ -5491,6 +5506,34 @@ function initPopoutSystem() {
     }
   }
 
+  let popoutWatchTimer = null;
+
+  function stopPopoutWatchTimer() {
+    if (popoutWatchTimer) {
+      clearInterval(popoutWatchTimer);
+      popoutWatchTimer = null;
+    }
+  }
+
+  function ensurePopoutWatchTimer() {
+    if (openedPopoutWins.size === 0) {
+      stopPopoutWatchTimer();
+      return;
+    }
+    if (popoutWatchTimer) return;
+    popoutWatchTimer = setInterval(() => {
+      openedPopoutWins.forEach((win, viewName) => {
+        if (win && win.closed) {
+          openedPopoutWins.delete(viewName);
+          updatePanelOverlay(viewName, false);
+        }
+      });
+      if (openedPopoutWins.size === 0) {
+        stopPopoutWatchTimer();
+      }
+    }, 1000);
+  }
+
   function openPopout(viewName) {
     const existing = openedPopoutWins.get(viewName);
     if (existing && !existing.closed) {
@@ -5515,6 +5558,7 @@ function initPopoutSystem() {
     if (childWin) {
       openedPopoutWins.set(viewName, childWin);
       updatePanelOverlay(viewName, true);
+      ensurePopoutWatchTimer();
       childWin.focus();
     }
     return childWin;
@@ -5536,6 +5580,7 @@ function initPopoutSystem() {
     }
     openedPopoutWins.delete(viewName);
     updatePanelOverlay(viewName, false);
+    if (openedPopoutWins.size === 0) stopPopoutWatchTimer();
   }
 
   function dockAllIn() {
@@ -5546,6 +5591,7 @@ function initPopoutSystem() {
       } catch { }
     });
     openedPopoutWins.clear();
+    stopPopoutWatchTimer();
     ['flow', 'monitors', 'dock'].forEach((v) => updatePanelOverlay(v, false));
   }
 
@@ -5581,6 +5627,7 @@ function initPopoutSystem() {
       } else if (ev.data.type === 'POPOUT_GOODBYE' && ev.data.view) {
         openedPopoutWins.delete(ev.data.view);
         updatePanelOverlay(ev.data.view, false);
+        if (openedPopoutWins.size === 0) stopPopoutWatchTimer();
       } else if (ev.data.type === 'PURE_AUDIO_PLAY') {
         const bgPlayer = document.getElementById('bgAudioPlayer');
         if (bgPlayer && !bgPlayer.paused) {
@@ -5606,16 +5653,6 @@ function initPopoutSystem() {
       }
     });
   }
-
-  // 週期性心跳檢測：子視窗若被使用者手動透過作業系統 ✕ 關閉，自動清除佔位遮罩
-  setInterval(() => {
-    openedPopoutWins.forEach((win, viewName) => {
-      if (win && win.closed) {
-        openedPopoutWins.delete(viewName);
-        updatePanelOverlay(viewName, false);
-      }
-    });
-  }, 1000);
 }
 
 function connectWs() {
@@ -5631,6 +5668,12 @@ function connectWs() {
         return;
       }
       if (msg.type === 'STATE_UPDATE' && msg.data) {
+        if (Number.isFinite(msg.rev)) {
+          if (msg.rev < latestAppliedStateRev) {
+            return;
+          }
+          latestAppliedStateRev = Math.max(latestAppliedStateRev, msg.rev);
+        }
         syncTextDefaultStyleFromState(msg.data);
         renderState(msg.data);
       } else if (msg.type === 'VIRTUAL_DISPLAY_UPDATE' && msg.data?.virtualDisplay) {
@@ -7669,7 +7712,7 @@ let dskActiveDrag = null;
 let dskSelectedItem = null; // { slot, id }
 let dskTransformThrottleAt = 0;
 let dskLivePatchTimer = null;
-let dskLiveTickerStarted = false;
+let dskLiveTickerId = null;
 const dskKeyedBlobCache = new Map();
 const dskKeyedPending = new Set();
 const dskImageSizeCache = new Map();
@@ -9041,10 +9084,151 @@ function initOverlayDskSystem() {
     if (currentState) renderOverlayMonitorCanvas('pgm', currentState);
   });
 
-  if (!dskLiveTickerStarted) {
-    dskLiveTickerStarted = true;
-    setInterval(tickOverlayDynamicTexts, 250);
+  syncDskLiveTicker(currentState);
+}
+
+function hasDynamicDskTicker(state) {
+  if (!state || typeof state !== 'object') return false;
+  const checkList = (arr) => Array.isArray(arr) && arr.some((ov) => ov && (ov.kind === 'clock' || ov.kind === 'countdown'));
+  if (checkList(state.pgmOverlays) || checkList(state.pvwOverlays)) return true;
+  const ch = state.dskChannels || {};
+  return Boolean((ch.clk && ch.clk.item) || (ch.tmr && ch.tmr.item));
+}
+
+function syncDskLiveTicker(state) {
+  if (hasDynamicDskTicker(state)) {
+    if (!dskLiveTickerId) {
+      dskLiveTickerId = setInterval(tickOverlayDynamicTexts, 250);
+    }
+  } else if (dskLiveTickerId) {
+    clearInterval(dskLiveTickerId);
+    dskLiveTickerId = null;
   }
+}
+
+function initSystemHealthMonitor() {
+  const wrap = document.getElementById('systemHealthWrap');
+  const pillBtn = document.getElementById('btnSystemHealthPill');
+  const pillText = document.getElementById('systemHealthText');
+  const popover = document.getElementById('systemHealthPopover');
+  const refreshBtn = document.getElementById('btnSysHealthRefresh');
+  const headlineEl = document.getElementById('sysHealthHeadline');
+  const memSummaryEl = document.getElementById('sysHealthMemSummary');
+  const memBarEl = document.getElementById('sysHealthMemBar');
+  const nodeSummaryEl = document.getElementById('sysHealthNodeSummary');
+  const activeCountEl = document.getElementById('sysHealthActiveCount');
+  const engineListEl = document.getElementById('sysHealthEngineList');
+  if (!wrap || !pillBtn || !pillText || !popover) return;
+
+  let inflight = false;
+
+  const applyHealthData = (data, withDetail = false) => {
+    if (!data || !data.ok) return;
+    const level = data.level || 'healthy';
+    pillBtn.classList.toggle('is-warn', level === 'warn');
+    pillBtn.classList.toggle('is-critical', level === 'critical');
+    pillText.textContent = data.pillLabel || '系統監控中';
+    pillBtn.title = data.headline || '查看系統資源與背景引擎運作狀態';
+
+    if (!withDetail && popover.style.display === 'none') return;
+
+    if (headlineEl) {
+      headlineEl.textContent = data.headline || '';
+      headlineEl.classList.toggle('is-warn', level === 'warn');
+      headlineEl.classList.toggle('is-critical', level === 'critical');
+    }
+    const mem = data.memory || {};
+    if (memSummaryEl) {
+      memSummaryEl.textContent = `可用 ${Number(mem.freeGB || 0).toFixed(1)} / ${Number(mem.totalGB || 0).toFixed(1)} GB (${mem.usedPct || 0}% 已用)`;
+    }
+    if (memBarEl) {
+      memBarEl.style.width = `${Math.max(0, Math.min(100, Number(mem.usedPct || 0)))}%`;
+      memBarEl.classList.toggle('is-warn', level === 'warn');
+      memBarEl.classList.toggle('is-critical', level === 'critical');
+    }
+    const nd = data.node || {};
+    const bc = data.broadcastStats || {};
+    if (nodeSummaryEl) {
+      nodeSummaryEl.textContent = `主控台 ${nd.rssMB || 0} MB · 延遲 ${nd.eventLoopLagMs || 0} ms · 連線 ${data.wsClientCount || 0} · 省包 ${bc.coalescedCount || 0} 次`;
+    }
+    const engines = Array.isArray(data.engines) ? data.engines : [];
+    if (activeCountEl) {
+      activeCountEl.textContent = `${data.activeEngineCount || 0}/${engines.length} 運行中`;
+    }
+    if (engineListEl) {
+      engineListEl.innerHTML = '';
+      for (const eng of engines) {
+        const row = document.createElement('div');
+        row.className = `health-engine-row${eng.active ? ' is-active' : ''}`;
+        const left = document.createElement('span');
+        left.className = 'health-engine-name';
+        const dot = document.createElement('span');
+        dot.className = 'health-engine-badge';
+        const nameTxt = document.createElement('span');
+        nameTxt.textContent = eng.label || eng.id;
+        left.appendChild(dot);
+        left.appendChild(nameTxt);
+
+        const right = document.createElement('span');
+        right.className = 'health-engine-detail';
+        right.textContent = eng.memoryMB !== null && eng.memoryMB !== undefined
+          ? `${eng.detail} · ${eng.memoryMB} MB`
+          : eng.detail;
+
+        row.appendChild(left);
+        row.appendChild(right);
+        engineListEl.appendChild(row);
+      }
+    }
+  };
+
+  const fetchHealth = async (detail = false) => {
+    if (inflight) return;
+    inflight = true;
+    try {
+      const res = await fetch(detail ? '/api/system/health?detail=1' : '/api/system/health', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = await res.json();
+      applyHealthData(data, detail);
+    } catch { } finally {
+      inflight = false;
+    }
+  };
+
+  pillBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const isOpen = popover.style.display !== 'none';
+    popover.style.display = isOpen ? 'none' : 'flex';
+    pillBtn.setAttribute('aria-expanded', String(!isOpen));
+    if (!isOpen) {
+      const displayPop = document.getElementById('displaySettingsPopover');
+      const displayBtn = document.getElementById('btnDisplaySettingsToggle');
+      if (displayPop && displayBtn) {
+        displayPop.style.display = 'none';
+        displayBtn.setAttribute('aria-expanded', 'false');
+      }
+      fetchHealth(true);
+    }
+  });
+
+  refreshBtn?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    fetchHealth(true);
+  });
+
+  document.addEventListener('click', (e) => {
+    if (popover.style.display !== 'none' && !wrap.contains(e.target)) {
+      popover.style.display = 'none';
+      pillBtn.setAttribute('aria-expanded', 'false');
+    }
+  });
+
+  fetchHealth(false);
+  const pollTimer = setInterval(() => {
+    if (document.hidden) return;
+    fetchHealth(popover.style.display !== 'none');
+  }, 15000);
+  window.addEventListener('beforeunload', () => clearInterval(pollTimer), { once: true });
 }
 
 // 啟動入口
@@ -9054,6 +9238,7 @@ window.addEventListener('DOMContentLoaded', () => {
   initOverlayDskSystem();
   initLibraryAndShotboxSystem();
   initVirtualDisplaySystem();
+  initSystemHealthMonitor();
   bindEvents();
   initPopoutSystem();
   initUpdateSystem();

@@ -7,13 +7,32 @@ import path from 'path';
 import http from 'http';
 import os from 'os';
 import { spawn } from 'child_process';
+import { monitorEventLoopDelay } from 'perf_hooks';
 import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
 import { DeckStateMachine, DECK_ACTIONS } from './src/core/deck-state-machine.mjs';
 import { MediaPoolManager } from './src/core/media-pool-manager.mjs';
+import { LibraryPoolStore } from './src/core/library-pool-store.mjs';
 import { PptComEngine } from './src/core/ppt-com-engine.mjs';
+import { DocConvertEngine } from './src/core/doc-convert-engine.mjs';
+import { isDocType, resolveDocTypeByExt } from './src/core/doc-deck-logic.mjs';
 import { Updater } from './src/core/updater.mjs';
 import { AmrtfBridge } from './src/core/amrtf-bridge.mjs';
+import { AmrtfNativeController } from './src/core/amrtf-native-controller.mjs';
+import { AmrtfCueStore } from './src/core/amrtf-cue-store.mjs';
+import { buildAmrtfLessonCue, AMRTF_SERIES_CATALOG } from './src/core/amrtf-series-catalog.mjs';
+import { SystemAudioRecorder } from './src/core/system-audio-recorder.mjs';
+import { WebCueStore } from './src/core/web-cue-store.mjs';
+import { parseWebCueInput } from './src/core/web-cue-parser.mjs';
+import { WebStageController } from './src/core/web-stage-controller.mjs';
+import { LamrimQueryBridge } from './src/core/lamrim-query-bridge.mjs';
+import { FlightRecorder } from './src/core/flight-recorder.mjs';
+import { VirtualDisplayManager } from './src/core/virtual-display-manager.mjs';
+import { resolveMonitorMouseDecision } from './src/core/monitor-mouse-logic.mjs';
+import { OverlayCueStore } from './src/core/overlay-cue-store.mjs';
+import { OverlayStageEngine } from './src/core/overlay-stage-engine.mjs';
+import { tickDskChannels } from './src/core/overlay-logic.mjs';
+import { evaluateSystemHealth, parseTasklistCsvMemoryMap } from './src/core/system-health-logic.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -93,21 +112,46 @@ export async function createPptStageServer({
   mockPpt = false,
   targetDisplay = process.env.TARGET_DISPLAY || '',
   slidesDir = path.join(__dirname, 'assets', 'slides'),
+  docsDir = path.join(__dirname, 'assets', 'docs'),
   videosDir = path.join(__dirname, 'assets', 'videos'),
   previewsDir = path.join(__dirname, 'assets', 'previews'),
   imagesDir = path.join(__dirname, 'assets', 'images'),
   audiosDir = path.join(__dirname, 'assets', 'audios'),
   recordingsDir = path.join(__dirname, 'assets', 'recordings'),
   textsDir = path.join(__dirname, 'assets', 'texts'),
+  libraryDir = path.join(__dirname, 'assets', 'media-pool'),
   keyVisualDir = path.join(__dirname, 'assets', 'key-visual'),
-  amrtfWsUrl = process.env.AMRTF_DESK_WS_URL || 'ws://127.0.0.1:9998',
-  amrtfDeskUrl = process.env.AMRTF_DESK_URL || 'http://127.0.0.1:9998/desk',
-  amrtfDir = process.env.AMRTF_DESK_DIR || path.resolve(__dirname, '..', 'amrtf-desk'),
-  amrtfAutoConnect = !mockPpt
+  webCuesPath = path.join(__dirname, 'assets', 'web-cues', 'cues.json'),
+  amrtfCuesPath = path.join(__dirname, 'assets', 'amrtf-cues', 'cues.json'),
+  overlayCuesPath = path.join(__dirname, 'assets', 'overlay-cues', 'cues.json'),
+  logsDir = path.join(__dirname, 'logs'),
+  amrtfWsUrl = '',
+  amrtfAutoConnect = false,
+  amrtfDir = '',
+  amrtfDeskUrl = process.env.AMRTF_DESK_URL || 'https://www.amrtf.org/zh-hant/',
+  mockVirtualDisplayDriverInstalled = true
 } = {}) {
-  const poolManager = new MediaPoolManager({ slidesDir, videosDir, previewsDir, imagesDir, audiosDir, recordingsDir, textsDir });
+  const flightRecorder = new FlightRecorder({ logsDir, retentionDays: 7 });
+  flightRecorder.record('system', 'SERVER_INIT', { port, mockPpt, targetDisplay });
+  const loopDelayMonitor = monitorEventLoopDelay({ resolution: 20 });
+  loopDelayMonitor.enable();
+  const virtualDisplayManager = new VirtualDisplayManager({
+    mockMode: mockPpt,
+    initialMockDriverInstalled: mockVirtualDisplayDriverInstalled
+  });
+  const poolManager = new MediaPoolManager({ slidesDir, docsDir, videosDir, previewsDir, imagesDir, audiosDir, recordingsDir, textsDir });
+  const libraryStore = new LibraryPoolStore({ libraryDir });
   const pptEngine = new PptComEngine({
     workerScriptPath: path.join(__dirname, 'scripts', 'ppt-com-worker.ps1'),
+    mockMode: mockPpt,
+    targetDisplay
+  });
+  const docEngine = new DocConvertEngine({
+    workerScriptPath: path.join(__dirname, 'scripts', 'doc-convert-worker.ps1'),
+    mockMode: mockPpt
+  });
+  const overlayEngine = new OverlayStageEngine({
+    workerScriptPath: path.join(__dirname, 'scripts', 'overlay-stage-worker.ps1'),
     mockMode: mockPpt,
     targetDisplay
   });
@@ -123,42 +167,190 @@ export async function createPptStageServer({
     if (existingKvFiles.length > 0) {
       initialKeyVisualUrl = `/key-visual/${encodeURIComponent(existingKvFiles[0])}`;
     }
-  } catch {}
+  } catch { }
 
-  const screenInfo = await pptEngine.start();
+  let currentScreenInfo = await pptEngine.start();
+  const screenInfo = currentScreenInfo;
   let pptMetaMap = {};
+  let libraryPptMetaMap = {};
+  let docMetaMap = {};
+  let libraryDocMetaMap = {};
+
+  async function scanAndPrepareDocsInDir(targetDocsDir, targetPreviewsDir, targetMetaMap, isLib = false) {
+    if (!targetDocsDir || !fs.existsSync(targetDocsDir)) return;
+    const files = fs.readdirSync(targetDocsDir).filter((f) => /\.(pdf|docx|doc)$/i.test(f) && !f.startsWith('~$'));
+    for (const fileName of files) {
+      const docType = resolveDocTypeByExt(fileName);
+      if (!docType) continue;
+      const rawBase = fileName.replace(/\.(pdf|docx|doc)$/i, '');
+      const docId = `${docType}_${rawBase}`;
+      const filePath = path.join(targetDocsDir, fileName);
+      const previewDeckDir = path.join(targetPreviewsDir, docId);
+      try {
+        const res = await docEngine.prepareDocument({
+          docId,
+          filePath,
+          previewDeckDir,
+          initialPages: 3,
+          onBackgroundComplete: (updatedMeta) => {
+            targetMetaMap[docId] = updatedMeta;
+            if (isLib) {
+              libraryStore.updateDocMeta(targetMetaMap);
+              stateMachine.setPools({
+                libraryPool: libraryStore.scanAll(libraryPptMetaMap, libraryDocMetaMap)
+              });
+            } else {
+              stateMachine.setPools({
+                docPool: poolManager.scanDocs(docMetaMap)
+              });
+            }
+            broadcastState();
+          }
+        });
+        if (res && res.ok && res.meta) {
+          targetMetaMap[docId] = res.meta;
+        }
+      } catch (e) {
+        console.warn(`[DocEngine] 預熱掃描警告 (${fileName}):`, e.message);
+      }
+    }
+    if (isLib && files.length > 0 && Object.keys(targetMetaMap).length > 0) {
+      libraryStore.updateDocMeta(targetMetaMap);
+    }
+  }
+
   if (!mockPpt) {
     const scanRes = await pptEngine.scanAndExport({ slidesDir, previewsDir });
     if (scanRes && scanRes.ok && scanRes.metadata) {
       pptMetaMap = scanRes.metadata;
     }
+    try {
+      const libPptFiles = fs.existsSync(libraryStore.slidesDir)
+        ? fs.readdirSync(libraryStore.slidesDir).filter((f) => /\.(pptx|ppt|ppsx|pptm|ppsm)$/i.test(f) && !f.startsWith('~$'))
+        : [];
+      if (libPptFiles.length > 0) {
+        const libScanRes = await pptEngine.scanAndExport({
+          slidesDir: libraryStore.slidesDir,
+          previewsDir: libraryStore.previewsDir
+        });
+        if (libScanRes && libScanRes.ok && libScanRes.metadata) {
+          libraryPptMetaMap = libScanRes.metadata;
+          libraryStore.updatePptMeta(libraryPptMetaMap);
+        }
+      }
+    } catch (e) {
+      console.warn('[LibraryPool] PPT 預熱掃描警告:', e.message);
+    }
   }
+  await scanAndPrepareDocsInDir(docsDir, previewsDir, docMetaMap, false);
+  await scanAndPrepareDocsInDir(libraryStore.docsDir, libraryStore.previewsDir, libraryDocMetaMap, true);
 
   const initialPptPool = poolManager.scanSlides(pptMetaMap);
+  const initialDocPool = poolManager.scanDocs(docMetaMap);
   const initialVideoPool = poolManager.scanVideos();
   const initialImagePool = poolManager.scanImages();
   const initialAudioPool = poolManager.scanAudios();
   const initialTextPool = poolManager.scanTexts();
+  const webCueStore = new WebCueStore({ storePath: webCuesPath });
+  const initialWebCuePool = webCueStore.loadCues();
+  const amrtfCueStore = new AmrtfCueStore({ storePath: amrtfCuesPath });
+  const initialAmrtfCuePool = amrtfCueStore.loadCues();
+  const overlayCueStore = new OverlayCueStore({ storePath: overlayCuesPath });
+  const initialOverlayCuePool = overlayCueStore.loadCues();
+  const initialAmrtfDefaultStyle = amrtfCueStore.loadDefaultStyle();
+  const initialTextDefaultStyle = poolManager.loadTextDefaultStyle();
+  const initialLibraryPool = libraryStore.scanAll(libraryPptMetaMap, libraryDocMetaMap);
+  const initialShotbox = libraryStore.loadShotbox();
 
   const stateMachine = new DeckStateMachine({
     cleanColdBoot: true, // 長官鐵律：現場伺服器開機預設為純淨雙空槽 (STANDBY)，PGM 與 Preview 絕不預載素材
     pptPool: initialPptPool,
+    docPool: initialDocPool,
     videoPool: initialVideoPool,
     imagePool: initialImagePool,
     audioPool: initialAudioPool,
     textPool: initialTextPool,
+    webCuePool: initialWebCuePool,
+    amrtfCuePool: initialAmrtfCuePool,
+    overlayCuePool: initialOverlayCuePool,
+    libraryPool: initialLibraryPool,
+    shotbox: initialShotbox,
+    amrtfDefaultStyle: initialAmrtfDefaultStyle,
+    textDefaultStyle: initialTextDefaultStyle,
     keyVisualUrl: initialKeyVisualUrl,
     targetDisplay: screenInfo.deviceName || '\\\\.\\DISPLAY2',
     amrtfDeskUrl
   });
+  stateMachine.state.stageScreen = {
+    width: currentScreenInfo.width || 1920,
+    height: currentScreenInfo.height || 1080
+  };
 
   const wsClients = new Set();
+  let activeStageConnections = 0;
 
-  function broadcastState() {
-    const payload = JSON.stringify({
-      type: 'STATE_UPDATE',
-      data: stateMachine.getState()
+  function launchStageBrowserWindow(bounds) {
+    if (mockPpt || process.env.NO_BROWSER || !bounds || bounds.primary) return;
+    const browser = findBrowserExe();
+    if (!browser) return;
+    const srvPort = server?.address?.()?.port || port;
+    const stageProfileDir = path.join(os.tmpdir(), 'ppt-stage-deck-stage-profile');
+    try {
+      spawn(browser, [
+        `--user-data-dir=${stageProfileDir}`,
+        '--kiosk',
+        `--window-position=${bounds.x},${bounds.y}`,
+        `--window-size=${bounds.width},${bounds.height}`,
+        '--disable-session-crashed-bubble',
+        '--autoplay-policy=no-user-gesture-required',
+        '--disable-backgrounding-occluded-windows',
+        '--disable-renderer-backgrounding',
+        '--disable-features=CalculateNativeWinOcclusion',
+        '--no-first-run',
+        '--no-default-browser-check',
+        '--hide-scrollbars',
+        `http://127.0.0.1:${srvPort}/stage`
+      ], { detached: true, stdio: 'ignore' }).unref();
+    } catch { }
+  }
+
+  async function syncDisplayTopologyAfterChange(vddStatus) {
+    const refreshRes = await pptEngine.refreshScreen(vddStatus?.targetScreen || null);
+    if (refreshRes && refreshRes.screen) {
+      currentScreenInfo = refreshRes.screen;
+    } else if (vddStatus && vddStatus.targetScreen) {
+      currentScreenInfo = vddStatus.targetScreen;
+    }
+    stateMachine.state.targetDisplay = currentScreenInfo.deviceName || '\\\\.\\DISPLAY2';
+    stateMachine.state.stageScreen = {
+      width: currentScreenInfo.width || 1920,
+      height: currentScreenInfo.height || 1080
+    };
+    try { await amrtfController.updateStageBounds(currentScreenInfo); } catch { }
+    try { await webStageController.updateStageBounds(currentScreenInfo); } catch { }
+    try { await overlayEngine.updateStageBounds(currentScreenInfo); } catch { }
+    try { await syncOverlayStage(true); } catch { }
+    if (!currentScreenInfo.primary && activeStageConnections === 0) {
+      launchStageBrowserWindow(currentScreenInfo);
+    }
+    broadcastEvent('VIRTUAL_DISPLAY_UPDATE', {
+      virtualDisplay: vddStatus,
+      screen: currentScreenInfo
     });
+    broadcastState();
+  }
+
+  const broadcastStats = { sentCount: 0, coalescedCount: 0 };
+  let pendingBroadcastScheduled = false;
+  let stateRev = 0;
+
+  function cancelPendingBroadcast() {
+    pendingBroadcastScheduled = false;
+  }
+
+  function broadcastEvent(type, data, extra = null) {
+    if (wsClients.size === 0) return;
+    const payload = JSON.stringify(extra && typeof extra === 'object' ? { type, data, ...extra } : { type, data });
     for (const client of wsClients) {
       if (client.readyState === WebSocket.OPEN) {
         try { client.send(payload); } catch { }
@@ -166,153 +358,714 @@ export async function createPptStageServer({
     }
   }
 
-  function scheduleAmrtfStandbyHide() {
-    if (mockPpt) return;
-    for (const delayMs of [600, 1600, 3000, 5000]) {
-      setTimeout(() => {
-        const latestMode = stateMachine.getState().outputMode;
-        if (latestMode !== 'amrtf') {
-          pptEngine.setStageMode(latestMode).catch(() => {});
-        }
-      }, delayMs);
+  let macroLiveTimer = null;
+  let macroTickBusy = false;
+
+  function stopMacroLiveTicker() {
+    if (macroLiveTimer) {
+      clearInterval(macroLiveTimer);
+      macroLiveTimer = null;
     }
   }
 
-  const amrtfBridge = new AmrtfBridge({
-    wsUrl: amrtfWsUrl,
-    deskUrl: amrtfDeskUrl,
-    amrtfDir,
-    stageBounds: screenInfo,
-    autoConnect: amrtfAutoConnect,
-    onStateChange: (amrtfState) => {
-      const prevAmrtf = stateMachine.getState().amrtf || {};
-      const wasConnected = Boolean(prevAmrtf.connected);
-      const wasScreenConnected = Boolean(prevAmrtf.screenConnected);
-      stateMachine.dispatch(DECK_ACTIONS.SYNC_AMRTF_STATE, amrtfState);
-      broadcastState();
-      // 當大慈恩剛連線或放映艙剛就緒，且目前 PGM 並非手抄稿模式時，多波次將背景大慈恩放映視窗隱藏待命，杜絕啟動穿幫
-      if ((!wasConnected && amrtfState.connected) || (!wasScreenConnected && amrtfState.screenConnected)) {
-        if (stateMachine.getState().outputMode !== 'amrtf') {
-          scheduleAmrtfStandbyHide();
+  function syncMacroLiveTicker() {
+    if (mockPpt || isShuttingDown) {
+      stopMacroLiveTicker();
+      return;
+    }
+    const st = stateMachine.getState();
+    const hasPgmMacro = st.outputMode === 'ppt' && Boolean(st.pgm?.deckId) && Boolean(st.pgm?.macroActive);
+    const hasPvwMacro = !st.pvwMedia && !st.pvwVideo && Boolean(st.pvw?.deckId) && Boolean(st.pvw?.macroActive);
+    if (!hasPgmMacro && !hasPvwMacro) {
+      stopMacroLiveTicker();
+      return;
+    }
+    if (macroLiveTimer) return;
+    macroLiveTimer = setInterval(async () => {
+      if (macroTickBusy || isShuttingDown) return;
+      const cur = stateMachine.getState();
+      const pgmNeeds = cur.outputMode === 'ppt' && cur.pgm?.deckId && cur.pgm?.macroActive;
+      const pvwNeeds = !cur.pvwMedia && !cur.pvwVideo && cur.pvw?.deckId && cur.pvw?.macroActive;
+      if (!pgmNeeds && !pvwNeeds) {
+        stopMacroLiveTicker();
+        return;
+      }
+      macroTickBusy = true;
+      try {
+        let changed = false;
+        if (pgmNeeds) {
+          const capPgm = await pptEngine.captureSlotLive({ slot: 'pgm', deckId: resolvePptComDeckId(cur.pgm.deckId) });
+          const latestPgmState = stateMachine.getState();
+          if (
+            capPgm?.ok &&
+            capPgm.runtime?.livePreviewUrl &&
+            !isShuttingDown &&
+            latestPgmState.outputMode === 'ppt' &&
+            latestPgmState.pgm?.deckId === cur.pgm.deckId &&
+            latestPgmState.pgm?.macroActive
+          ) {
+            stateMachine.dispatch(DECK_ACTIONS.SYNC_PPT_RUNTIME, {
+              slot: 'pgm',
+              ...capPgm.runtime,
+              deckId: cur.pgm.deckId,
+              macroActive: true
+            });
+            changed = true;
+          }
+        }
+        if (pvwNeeds) {
+          const capPvw = await pptEngine.captureSlotLive({ slot: 'pvw', deckId: resolvePptComDeckId(cur.pvw.deckId) });
+          const latestPvwState = stateMachine.getState();
+          if (
+            capPvw?.ok &&
+            capPvw.runtime?.livePreviewUrl &&
+            !isShuttingDown &&
+            !latestPvwState.pvwMedia &&
+            !latestPvwState.pvwVideo &&
+            latestPvwState.pvw?.deckId === cur.pvw.deckId &&
+            latestPvwState.pvw?.macroActive
+          ) {
+            stateMachine.dispatch(DECK_ACTIONS.SYNC_PPT_RUNTIME, {
+              slot: 'pvw',
+              ...capPvw.runtime,
+              deckId: cur.pvw.deckId,
+              macroActive: true
+            });
+            changed = true;
+          }
+        }
+        if (changed) {
+          broadcastState();
+        }
+      } catch { } finally {
+        macroTickBusy = false;
+      }
+    }, 1000);
+    if (typeof macroLiveTimer.unref === 'function') macroLiveTimer.unref();
+  }
+
+  function resolveLocalOverlayMediaPath(urlStr) {
+    if (!urlStr || typeof urlStr !== 'string') return '';
+    let cleanPath = urlStr.split('?')[0];
+    try { cleanPath = decodeURIComponent(cleanPath); } catch { }
+
+    const checkInside = (rootDir, relPart) => {
+      if (!rootDir || !relPart) return '';
+      const resolvedRoot = path.resolve(rootDir);
+      const fullPath = path.resolve(rootDir, relPart);
+      if (!fullPath.startsWith(resolvedRoot + path.sep)) return '';
+      if (fs.existsSync(fullPath) && fs.statSync(fullPath).isFile()) return fullPath;
+      return '';
+    };
+
+    if (cleanPath.startsWith('/images/')) {
+      return checkInside(imagesDir, path.basename(cleanPath));
+    }
+    if (cleanPath.startsWith('/media-pool/images/')) {
+      return checkInside(libraryStore.imagesDir, path.basename(cleanPath));
+    }
+    if (cleanPath.startsWith('/previews/')) {
+      const rel = cleanPath.slice('/previews/'.length);
+      return checkInside(previewsDir, rel) || checkInside(libraryStore.previewsDir, rel);
+    }
+    if (cleanPath.startsWith('/media-pool/previews/')) {
+      const rel = cleanPath.slice('/media-pool/previews/'.length);
+      return checkInside(libraryStore.previewsDir, rel) || checkInside(previewsDir, rel);
+    }
+    return '';
+  }
+
+  function enrichOverlaysWithLocalPaths(overlays) {
+    if (!Array.isArray(overlays)) return [];
+    return overlays.map((ov) => {
+      if (!ov || (ov.kind !== 'image' && ov.kind !== 'ppt-key')) return ov;
+      let targetUrl = '';
+      if (ov.kind === 'image') {
+        targetUrl = ov.imageConfig?.imageUrl || '';
+      } else if (ov.kind === 'ppt-key') {
+        const keyMode = ov.keyMode || 'alpha';
+        const alphaUrl = ov.pptKeyConfig?.alphaSlideUrl || '';
+        const slideUrl = ov.pptKeyConfig?.slideUrl || '';
+        targetUrl = keyMode === 'alpha' && alphaUrl ? alphaUrl : slideUrl;
+        if (keyMode === 'alpha' && alphaUrl && !resolveLocalOverlayMediaPath(alphaUrl)) {
+          targetUrl = slideUrl;
         }
       }
+      const localImagePath = resolveLocalOverlayMediaPath(targetUrl);
+      return {
+        ...ov,
+        localImagePath
+      };
+    });
+  }
+
+  let lastOverlaySig = '';
+  async function syncOverlayStage(force = false) {
+    if (isShuttingDown) return;
+    const st = stateMachine.getState();
+    const enrichedOverlays = enrichOverlaysWithLocalPaths(st.pgmOverlays || []);
+    const payload = {
+      overlays: enrichedOverlays,
+      isBlackScreen: Boolean(st.isBlackScreen),
+      screen: currentScreenInfo
+    };
+    const sig = JSON.stringify(payload);
+    if (!force && sig === lastOverlaySig) return;
+    lastOverlaySig = sig;
+    try {
+      await overlayEngine.syncOverlays(payload);
+    } catch { }
+  }
+
+  let lastCountdownTickAt = 0;
+  let overlayPruneTimer = null;
+
+  function stopOverlayPruneTimer() {
+    if (overlayPruneTimer) {
+      clearInterval(overlayPruneTimer);
+      overlayPruneTimer = null;
+    }
+  }
+
+  function syncOverlayPruneTimer() {
+    if (isShuttingDown) {
+      stopOverlayPruneTimer();
+      return;
+    }
+    const st = stateMachine.getState();
+    const channels = st.dskChannels || {};
+    const hasAuto = Object.values(channels).some((ch) => Boolean(ch && ch.autoTransition));
+    const hasActiveTmr = Boolean(channels.tmr && channels.tmr.onAir && channels.tmr.item);
+    if (!hasAuto && !hasActiveTmr) {
+      stopOverlayPruneTimer();
+      return;
+    }
+    if (overlayPruneTimer) return;
+    overlayPruneTimer = setInterval(() => {
+      if (isShuttingDown) {
+        stopOverlayPruneTimer();
+        return;
+      }
+      const curSt = stateMachine.getState();
+      const curChannels = curSt.dskChannels || {};
+      const curAuto = Object.values(curChannels).some((ch) => Boolean(ch && ch.autoTransition));
+      const curTmr = Boolean(curChannels.tmr && curChannels.tmr.onAir && curChannels.tmr.item);
+      if (!curAuto && !curTmr) {
+        stopOverlayPruneTimer();
+        return;
+      }
+      const now = Date.now();
+      if (!curAuto && (now - lastCountdownTickAt) < 250) return;
+      lastCountdownTickAt = now;
+      const tickRes = tickDskChannels(curChannels, now);
+      if (tickRes.changed) {
+        handleAction(DECK_ACTIONS.OVERLAY_TICK_PRUNE, { nowMs: now }).catch(() => { });
+      }
+    }, 50);
+    if (typeof overlayPruneTimer.unref === 'function') overlayPruneTimer.unref();
+  }
+
+  function broadcastState() {
+    syncMacroLiveTicker();
+    syncOverlayPruneTimer();
+    if (isShuttingDown || wsClients.size === 0) return;
+    if (pendingBroadcastScheduled) {
+      broadcastStats.coalescedCount += 1;
+      return;
+    }
+    pendingBroadcastScheduled = true;
+    queueMicrotask(() => {
+      if (!pendingBroadcastScheduled || isShuttingDown || wsClients.size === 0) {
+        pendingBroadcastScheduled = false;
+        return;
+      }
+      pendingBroadcastScheduled = false;
+      broadcastStats.sentCount += 1;
+      stateRev += 1;
+      broadcastEvent('STATE_UPDATE', stateMachine.getState(), { rev: stateRev });
+    });
+  }
+
+  let cachedTasklistAt = 0;
+  let cachedTasklistMap = new Map();
+  let tasklistInFlight = null;
+
+  async function queryProcessMemoryMapCached() {
+    if (mockPpt || process.platform !== 'win32') return new Map();
+    const now = Date.now();
+    if (now - cachedTasklistAt < 3000 && cachedTasklistMap.size > 0) {
+      return cachedTasklistMap;
+    }
+    if (tasklistInFlight) return tasklistInFlight;
+    tasklistInFlight = new Promise((resolve) => {
+      try {
+        const cp = spawn('tasklist.exe', ['/FO', 'CSV', '/NH'], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+        let out = '';
+        const timer = setTimeout(() => {
+          try { cp.kill(); } catch { }
+          resolve(cachedTasklistMap);
+        }, 2000);
+        cp.stdout?.on('data', (chunk) => { out += chunk.toString('utf8'); });
+        cp.on('exit', () => {
+          clearTimeout(timer);
+          const parsed = parseTasklistCsvMemoryMap(out);
+          if (parsed.size > 0) {
+            cachedTasklistMap = parsed;
+            cachedTasklistAt = Date.now();
+          }
+          resolve(parsed);
+        });
+        cp.on('error', () => {
+          clearTimeout(timer);
+          resolve(cachedTasklistMap);
+        });
+      } catch {
+        resolve(cachedTasklistMap);
+      }
+    }).finally(() => {
+      tasklistInFlight = null;
+    });
+    return tasklistInFlight;
+  }
+
+  async function collectSystemHealth({ includeProcessMemory = false } = {}) {
+    const procMem = process.memoryUsage();
+    const lagNs = Number(loopDelayMonitor.mean || 0);
+    const eventLoopLagMs = Number.isFinite(lagNs) && lagNs > 0 ? Math.max(0, Math.round((lagNs / 1e6) - 20)) : 0;
+    try { loopDelayMonitor.reset(); } catch { }
+
+    const pptAlive = Boolean(pptEngine.proc && !pptEngine.proc.killed && pptEngine.proc.exitCode === null && pptEngine.proc.pid);
+    const ovlAlive = Boolean(overlayEngine.proc && !overlayEngine.proc.killed && overlayEngine.proc.exitCode === null && overlayEngine.proc.pid);
+    const amrtfInfo = amrtfController.getProcessInfo();
+    const webInfo = webStageController.getProcessInfo();
+    const lamrimInfo = lamrimQueryBridge.getProcessInfo();
+    const recStatus = systemRecorder.getStatus();
+    const recAlive = Boolean(recStatus.active);
+    const recPid = systemRecorder.proc && !systemRecorder.proc.killed && systemRecorder.proc.exitCode === null ? systemRecorder.proc.pid : null;
+
+    const rawEngines = [
+      {
+        id: 'ppt',
+        label: 'PowerPoint 引擎',
+        active: pptAlive,
+        detail: pptAlive ? '背景 COM 待命中' : (mockPpt ? '測試模式' : '未啟動'),
+        pids: pptAlive ? [pptEngine.proc.pid] : []
+      },
+      {
+        id: 'overlay',
+        label: '疊加字卡舞台',
+        active: ovlAlive,
+        detail: ovlAlive ? '置頂透明層待命中' : (mockPpt ? '測試模式' : '未啟動'),
+        pids: ovlAlive ? [overlayEngine.proc.pid] : []
+      },
+      {
+        id: 'stage',
+        label: '大螢幕投影頁',
+        active: activeStageConnections > 0,
+        detail: activeStageConnections > 0 ? `${activeStageConnections} 個輸出連線中` : '尚未開啟 /stage',
+        pids: []
+      },
+      {
+        id: 'amrtf',
+        label: '大慈恩手抄稿',
+        active: amrtfInfo.active,
+        detail: amrtfInfo.detail,
+        pids: amrtfInfo.pids
+      },
+      {
+        id: 'webStage',
+        label: '廣論網頁舞台',
+        active: webInfo.active,
+        detail: webInfo.detail,
+        pids: webInfo.pids
+      },
+      {
+        id: 'lamrimQuery',
+        label: '廣論連結查詢',
+        active: lamrimInfo.active,
+        detail: lamrimInfo.detail,
+        pids: lamrimInfo.pids
+      },
+      {
+        id: 'recorder',
+        label: '系統混音錄製',
+        active: recAlive,
+        detail: recAlive ? '錄音進行中' : '待命休眠',
+        pids: recPid ? [recPid] : []
+      }
+    ];
+
+    const hasPids = rawEngines.some((e) => e.pids.length > 0);
+    const memMap = includeProcessMemory && hasPids ? await queryProcessMemoryMapCached() : null;
+
+    const engines = rawEngines.map((e) => {
+      let memoryMB = null;
+      if (memMap && e.pids.length > 0) {
+        let sum = 0;
+        let found = false;
+        for (const pid of e.pids) {
+          if (memMap.has(pid)) {
+            sum += memMap.get(pid);
+            found = true;
+          }
+        }
+        if (found) memoryMB = Math.round(sum * 10) / 10;
+      }
+      return {
+        id: e.id,
+        label: e.label,
+        active: e.active,
+        detail: e.detail,
+        pid: e.pids[0] || null,
+        memoryMB
+      };
+    });
+
+    return {
+      ok: true,
+      detailIncluded: Boolean(includeProcessMemory),
+      checkedAt: new Date().toISOString(),
+      ...evaluateSystemHealth({
+        totalMemBytes: os.totalmem(),
+        freeMemBytes: os.freemem(),
+        nodeRssBytes: procMem.rss,
+        nodeHeapUsedBytes: procMem.heapUsed,
+        eventLoopLagMs,
+        engines,
+        wsClientCount: wsClients.size,
+        broadcastStats
+      })
+    };
+  }
+
+  const systemRecorder = new SystemAudioRecorder({
+    recordingsDir,
+    mockMode: mockPpt,
+    onLevel: (level) => {
+      broadcastEvent('SYSTEM_REC_LEVEL', { level });
     }
   });
-  amrtfBridge.start();
+
+  const amrtfController = new AmrtfNativeController({
+    mockMode: mockPpt,
+    stageBounds: screenInfo,
+    defaultStyle: initialAmrtfDefaultStyle,
+    onStateChange: (amrtfState) => {
+      stateMachine.dispatch(DECK_ACTIONS.SYNC_AMRTF_STATE, amrtfState);
+      broadcastState();
+    }
+  });
+  if (!amrtfWsUrl) {
+    stateMachine.dispatch(DECK_ACTIONS.SYNC_AMRTF_STATE, amrtfController.getState());
+  } else {
+    stateMachine.state.amrtf.connected = false;
+  }
+
+  const amrtfBridge = amrtfWsUrl
+    ? new AmrtfBridge({
+      wsUrl: amrtfWsUrl,
+      deskUrl: amrtfDeskUrl,
+      amrtfDir,
+      stageBounds: screenInfo,
+      autoConnect: Boolean(amrtfAutoConnect),
+      onStateChange: (bridgeState) => {
+        stateMachine.dispatch(DECK_ACTIONS.SYNC_AMRTF_STATE, bridgeState);
+        broadcastState();
+      }
+    })
+    : null;
+  if (amrtfBridge) {
+    amrtfBridge.start();
+  }
+
+  function persistAmrtfSlotPrefs(target = 'pgm') {
+    try {
+      const snap = amrtfController.exportHandoffSnapshot(target);
+      if (snap && snap.cueId) {
+        amrtfCueStore.updateCuePrefs(snap.cueId, snap);
+      }
+    } catch { }
+  }
+
+  function resolvePptComDeckId(deckId) {
+    if (!deckId) return null;
+    if (String(deckId).startsWith('lib_ppt_')) {
+      return String(deckId).slice('lib_ppt_'.length);
+    }
+    return deckId;
+  }
+
+  function getNativePptSlotDeckId(slot) {
+    if (!slot || !slot.deckId || slot.type !== 'ppt') return null;
+    return resolvePptComDeckId(slot.deckId);
+  }
+
+  function resolveDeckEditContext(deckId) {
+    const rawStr = String(deckId || '');
+    const deck = stateMachine.findDeck(rawStr);
+    const isDoc = Boolean(deck && isDocType(deck.type));
+    const isLib = Boolean(
+      rawStr.startsWith('lib_ppt_') ||
+      rawStr.startsWith('lib_pdf_') ||
+      rawStr.startsWith('lib_word_') ||
+      deck?.isLibraryItem
+    );
+    const comDeckId = isDoc
+      ? (deck.rawDeckId || rawStr.replace(/^lib_(?:pdf|word)_/, ''))
+      : resolvePptComDeckId(deck?.id || rawStr);
+    const targetSlidesDir = isDoc
+      ? (isLib ? libraryStore.docsDir : docsDir)
+      : (isLib ? libraryStore.slidesDir : slidesDir);
+    const targetPreviewsDir = isLib ? libraryStore.previewsDir : previewsDir;
+    const filePath = deck?.fileName ? path.join(targetSlidesDir, deck.fileName) : '';
+    return { isLib, isDoc, comDeckId, deck, targetSlidesDir, targetPreviewsDir, filePath };
+  }
+
+  function resolveAmrtfCueHandoff(cueId, preferredSnapshot = null) {
+    if (preferredSnapshot && preferredSnapshot.cueId === cueId) {
+      return preferredSnapshot;
+    }
+    const stored = cueId ? amrtfCueStore.getCue(cueId) : null;
+    if (stored && stored.prefs) {
+      return { cueId: stored.id, url: stored.url, ...stored.prefs };
+    }
+    const libStored = cueId && String(cueId).startsWith('lib_amrtf_') ? libraryStore.findItem(cueId, libraryPptMetaMap) : null;
+    if (libStored && libStored.cue && libStored.cue.prefs) {
+      return { cueId: libStored.id, url: libStored.url, ...libStored.cue.prefs };
+    }
+    const fallbackAppearance = amrtfCueStore.loadDefaultStyle() || amrtfCueStore.getLastAppearance();
+    if (fallbackAppearance) {
+      const refItem = stored || libStored?.cue || null;
+      const isYoutube = refItem ? refItem.engineType === 'youtube' : false;
+      return {
+        cueId,
+        ...fallbackAppearance,
+        showVideoFrame: isYoutube ? Boolean(fallbackAppearance.showVideoFrame) : false,
+        currentTime: 0,
+        scrollY: 0,
+        interval: { enabled: false, start: 0, end: 0, loop: false }
+      };
+    }
+    return null;
+  }
+
+  const webStageController = new WebStageController({
+    mockMode: mockPpt,
+    stageBounds: screenInfo,
+    onStateChange: (webStageState) => {
+      stateMachine.dispatch(DECK_ACTIONS.SYNC_WEB_STAGE_STATE, webStageState);
+      broadcastState();
+    }
+  });
+
+  const lamrimQueryBridge = new LamrimQueryBridge({
+    mockMode: mockPpt
+  });
 
   let actionQueue = Promise.resolve();
   function handleAction(action, payload = {}) {
     const next = actionQueue.then(() => executeAction(action, payload));
-    actionQueue = next.catch(() => {});
+    actionQueue = next.catch(() => { });
     return next;
   }
 
   async function executeAction(action, payload = {}) {
+    const actionStartMs = Date.now();
     if (action === DECK_ACTIONS.REFRESH_POOLS) {
       if (!mockPpt) {
         const scanRes = await pptEngine.scanAndExport({ slidesDir, previewsDir });
         if (scanRes && scanRes.ok && scanRes.metadata) {
           pptMetaMap = scanRes.metadata;
         }
+        try {
+          const libPptFiles = fs.existsSync(libraryStore.slidesDir)
+            ? fs.readdirSync(libraryStore.slidesDir).filter((f) => /\.(pptx|ppt|ppsx|pptm|ppsm)$/i.test(f) && !f.startsWith('~$'))
+            : [];
+          if (libPptFiles.length > 0) {
+            const libScan = await pptEngine.scanAndExport({ slidesDir: libraryStore.slidesDir, previewsDir: libraryStore.previewsDir });
+            if (libScan && libScan.ok && libScan.metadata) {
+              libraryPptMetaMap = libScan.metadata;
+              libraryStore.updatePptMeta(libraryPptMetaMap);
+            }
+          }
+        } catch { }
       }
+      await scanAndPrepareDocsInDir(docsDir, previewsDir, docMetaMap, false);
+      await scanAndPrepareDocsInDir(libraryStore.docsDir, libraryStore.previewsDir, libraryDocMetaMap, true);
       stateMachine.setPools({
         pptPool: poolManager.scanSlides(pptMetaMap),
+        docPool: poolManager.scanDocs(docMetaMap),
         videoPool: poolManager.scanVideos(),
         imagePool: poolManager.scanImages(),
         audioPool: poolManager.scanAudios(),
-        textPool: poolManager.scanTexts()
+        textPool: poolManager.scanTexts(),
+        webCuePool: webCueStore.loadCues(),
+        amrtfCuePool: amrtfCueStore.loadCues(),
+        overlayCuePool: overlayCueStore.loadCues(),
+        libraryPool: libraryStore.scanAll(libraryPptMetaMap, libraryDocMetaMap),
+        shotbox: libraryStore.loadShotbox()
       });
       broadcastState();
       return stateMachine.getState();
     }
 
-    const prevOutputMode = stateMachine.getState().outputMode;
+    const prevState = stateMachine.getState();
+    const prevOutputMode = prevState.outputMode;
+    const prevPvwAmrtfId = prevState.pvwMedia?.type === 'amrtf' ? prevState.pvwMedia.id : null;
+    const prevPgmAmrtfId = prevOutputMode === 'amrtf' && prevState.activeMedia?.type === 'amrtf' ? prevState.activeMedia.id : null;
+    const prevPvwWebId = prevState.pvwMedia?.type === 'web' ? prevState.pvwMedia.id : null;
+
+    // 📖 切離或 CUT 切換前先將當前 PGM / PVW 卡片的調整參數持久化，並擷取交接快照
+    let pvwHandoffSnapshot = null;
+    let pgmHandoffSnapshot = null;
+    if (prevPvwAmrtfId) {
+      persistAmrtfSlotPrefs('pvw');
+    }
+    if (prevPgmAmrtfId) {
+      persistAmrtfSlotPrefs('pgm');
+    }
+    if (action === DECK_ACTIONS.CUT_SWAP) {
+      if (prevPvwAmrtfId) {
+        pvwHandoffSnapshot = amrtfController.exportHandoffSnapshot('pvw');
+        await amrtfController.pausePreview();
+      }
+      if (prevPgmAmrtfId) {
+        pgmHandoffSnapshot = amrtfController.exportHandoffSnapshot('pgm');
+      }
+    }
+
     const nextState = stateMachine.dispatch(action, payload);
 
-    // 🔇 聲音互鎖 (Audio Interlock)：當 PGM 從「大慈恩手抄稿 (amrtf)」切離至任何其他模式時，立即自動暫停手抄稿音訊！
+    if (
+      action === DECK_ACTIONS.SET_SHOTBOX_MODE ||
+      action === DECK_ACTIONS.ASSIGN_SHOTBOX_PAD ||
+      action === DECK_ACTIONS.CLEAR_SHOTBOX_PAD
+    ) {
+      libraryStore.saveShotbox(nextState.shotbox);
+    }
+
+    // 🔇 聲音互鎖 (Audio Interlock)：當 PGM 從「大慈恩手抄稿 (amrtf)」切離至任何其他模式時，立即暫停媒體並最小化隱藏無邊框視窗！
     if (prevOutputMode === 'amrtf' && nextState.outputMode !== 'amrtf') {
-      amrtfBridge.pauseForInterlock();
+      if (amrtfBridge && amrtfBridge.getState().connected) {
+        amrtfBridge.pauseForInterlock();
+      }
+      await amrtfController.hideAndPause();
+    }
+
+    // 🔇 聲音互鎖 (Audio Interlock)：當 PGM 從「廣論網頁舞台 (web)」切離至任何其他模式時，立即透過 CDP 暫停媒體並隱藏無邊框視窗！
+    if (prevOutputMode === 'web' && nextState.outputMode !== 'web') {
+      await webStageController.hideAndPause();
+    }
+
+    if (action === DECK_ACTIONS.SET_WEB_ZOOM) {
+      await webStageController.setZoom(Number(nextState.webStage?.zoom) || 1.0);
+    }
+
+    if (action === DECK_ACTIONS.SET_WEB_TEXT_SIZE) {
+      await webStageController.applyTextSize(nextState.webStage?.textSize || 'large');
     }
 
     // 先行廣播樂觀狀態，確保前端 UI 即刻更新預覽圖與標題，絕不因背景 PowerPoint COM 耗時而卡住畫面！
     broadcastState();
+    if (
+      String(action).startsWith('OVERLAY_') ||
+      String(action).startsWith('DSK_') ||
+      action === DECK_ACTIONS.CUT_SWAP ||
+      action === DECK_ACTIONS.TOGGLE_BLACK
+    ) {
+      await syncOverlayStage();
+    } else {
+      syncOverlayStage().catch(() => { });
+    }
 
     if (!mockPpt) {
-      const isLoadPgmPpt =
+      const isLoadPgmDeck =
         action === DECK_ACTIONS.LOAD_PGM ||
-        (action === DECK_ACTIONS.PLAY_MEDIA_PGM && nextState.outputMode === 'ppt' && nextState.pgm.deckId);
-      const isLoadPvwPpt =
+        (action === DECK_ACTIONS.PLAY_MEDIA_PGM && (nextState.outputMode === 'ppt' || nextState.outputMode === 'doc') && nextState.pgm.deckId);
+      const isLoadPvwDeck =
         action === DECK_ACTIONS.LOAD_PVW ||
-        (action === DECK_ACTIONS.LOAD_MEDIA_PVW && nextState.pvw.type === 'ppt' && nextState.pvw.deckId);
+        (action === DECK_ACTIONS.LOAD_MEDIA_PVW && (nextState.pvw.type === 'ppt' || isDocType(nextState.pvw.type)) && nextState.pvw.deckId);
 
-      if (isLoadPgmPpt || isLoadPvwPpt) {
+      if (isLoadPgmDeck || isLoadPvwDeck) {
+        const pgmComId = getNativePptSlotDeckId(nextState.pgm);
+        const pvwComId = getNativePptSlotDeckId(nextState.pvw);
         const slotRes = await pptEngine.setSlots({
-          pgmDeckId: nextState.pgm.deckId,
-          pvwDeckId: nextState.pvw.deckId,
-          stageMode: nextState.outputMode
+          pgmDeckId: pgmComId,
+          pvwDeckId: pvwComId,
+          stageMode: nextState.outputMode,
+          pgmSlide: pgmComId ? (nextState.pgm.currentSlide || null) : null,
+          pvwSlide: pvwComId ? (nextState.pvw.currentSlide || null) : null
         });
-        if (isLoadPgmPpt && nextState.pgm.currentSlide > 0) {
-          const stepRes = await pptEngine.stepSlot({ slot: 'pgm', deckId: nextState.pgm.deckId, direction: 'goto', slide: nextState.pgm.currentSlide });
+        if (isLoadPgmDeck && pgmComId && nextState.pgm.currentSlide > 0) {
+          const stepRes = await pptEngine.stepSlot({ slot: 'pgm', deckId: pgmComId, direction: 'goto', slide: nextState.pgm.currentSlide });
           if (stepRes && stepRes.ok && stepRes.runtime) {
-            stateMachine.dispatch(DECK_ACTIONS.SYNC_PPT_RUNTIME, { slot: 'pgm', ...stepRes.runtime });
+            stateMachine.dispatch(DECK_ACTIONS.SYNC_PPT_RUNTIME, { slot: 'pgm', ...stepRes.runtime, deckId: nextState.pgm.deckId });
           }
-        } else if (slotRes && slotRes.ok && slotRes.pgm) {
-          stateMachine.dispatch(DECK_ACTIONS.SYNC_PPT_RUNTIME, { slot: 'pgm', ...slotRes.pgm });
+        } else if (slotRes && slotRes.ok && slotRes.pgm && pgmComId) {
+          stateMachine.dispatch(DECK_ACTIONS.SYNC_PPT_RUNTIME, { slot: 'pgm', ...slotRes.pgm, deckId: nextState.pgm.deckId });
         }
-        if (isLoadPvwPpt && nextState.pvw.currentSlide > 0) {
-          const stepRes = await pptEngine.stepSlot({ slot: 'pvw', deckId: nextState.pvw.deckId, direction: 'goto', slide: nextState.pvw.currentSlide });
+        if (isLoadPvwDeck && pvwComId && nextState.pvw.currentSlide > 0 && nextState.outputMode === 'ppt') {
+          const stepRes = await pptEngine.stepSlot({ slot: 'pvw', deckId: pvwComId, direction: 'goto', slide: nextState.pvw.currentSlide });
           if (stepRes && stepRes.ok && stepRes.runtime) {
-            stateMachine.dispatch(DECK_ACTIONS.SYNC_PPT_RUNTIME, { slot: 'pvw', ...stepRes.runtime });
+            stateMachine.dispatch(DECK_ACTIONS.SYNC_PPT_RUNTIME, { slot: 'pvw', ...stepRes.runtime, deckId: nextState.pvw.deckId });
           }
-        } else if (slotRes && slotRes.ok && slotRes.pvw) {
-          stateMachine.dispatch(DECK_ACTIONS.SYNC_PPT_RUNTIME, { slot: 'pvw', ...slotRes.pvw });
+        } else if (slotRes && slotRes.ok && slotRes.pvw && pvwComId) {
+          stateMachine.dispatch(DECK_ACTIONS.SYNC_PPT_RUNTIME, { slot: 'pvw', ...slotRes.pvw, deckId: nextState.pvw.deckId });
         }
       } else if (action === DECK_ACTIONS.CUT_SWAP) {
+        const pgmComId = getNativePptSlotDeckId(nextState.pgm);
+        const pvwComId = getNativePptSlotDeckId(nextState.pvw);
         if (nextState.outputMode !== 'ppt') {
-          // 將 PVW 預覽影片/圖片/音訊/空槽推上 PGM 舞台播出，原 PGM 簡報退居 PVW
+          // 將 PVW 預覽影片/圖片/音訊/PDF/Word/空槽推上 PGM 舞台播出，原 PGM 簡報退居 PVW
           const slotRes = await pptEngine.setSlots({
-            pgmDeckId: nextState.pgm.deckId || null,
-            pvwDeckId: nextState.pvw.deckId || null,
-            stageMode: nextState.outputMode
+            pgmDeckId: pgmComId || null,
+            pvwDeckId: pvwComId || null,
+            stageMode: nextState.outputMode,
+            pgmSlide: null,
+            pvwSlide: pvwComId ? (nextState.pvw.currentSlide || null) : null
           });
-          if (slotRes && slotRes.ok && slotRes.pvw && nextState.pvw.deckId) {
-            stateMachine.dispatch(DECK_ACTIONS.SYNC_PPT_RUNTIME, { slot: 'pvw', ...slotRes.pvw });
+          if (slotRes && slotRes.ok && slotRes.pvw && pvwComId) {
+            stateMachine.dispatch(DECK_ACTIONS.SYNC_PPT_RUNTIME, { slot: 'pvw', ...slotRes.pvw, deckId: nextState.pvw.deckId });
           }
-        } else if (nextState.pgm.deckId && nextState.pvw.deckId) {
+        } else if (pgmComId && pvwComId) {
           // 雙 PPT 互切
           const swapRes = await pptEngine.cutSwap();
           if (swapRes && swapRes.ok && swapRes.pgm) {
-            stateMachine.dispatch(DECK_ACTIONS.SYNC_PPT_RUNTIME, { slot: 'pgm', ...swapRes.pgm });
+            stateMachine.dispatch(DECK_ACTIONS.SYNC_PPT_RUNTIME, { slot: 'pgm', ...swapRes.pgm, deckId: nextState.pgm.deckId });
           }
           if (swapRes && swapRes.ok && swapRes.pvw) {
-            stateMachine.dispatch(DECK_ACTIONS.SYNC_PPT_RUNTIME, { slot: 'pvw', ...swapRes.pvw });
+            stateMachine.dispatch(DECK_ACTIONS.SYNC_PPT_RUNTIME, { slot: 'pvw', ...swapRes.pvw, deckId: nextState.pvw.deckId });
           }
           await pptEngine.setStageMode(nextState.outputMode);
         } else {
-          // 單 PPT 從 PVW 切上 PGM（原 PGM 為影片或空槽）
+          // 單 PPT 從 PVW 切上 PGM（原 PGM 為影片、文件或空槽）
           const slotRes = await pptEngine.setSlots({
-            pgmDeckId: nextState.pgm.deckId || null,
-            pvwDeckId: nextState.pvw.deckId || null,
-            stageMode: 'ppt'
+            pgmDeckId: pgmComId || null,
+            pvwDeckId: pvwComId || null,
+            stageMode: 'ppt',
+            pgmSlide: pgmComId ? (nextState.pgm.currentSlide || null) : null,
+            pvwSlide: pvwComId ? (nextState.pvw.currentSlide || null) : null
           });
-          if (slotRes && slotRes.ok && slotRes.pgm && nextState.pgm.deckId) {
-            stateMachine.dispatch(DECK_ACTIONS.SYNC_PPT_RUNTIME, { slot: 'pgm', ...slotRes.pgm });
+          if (slotRes && slotRes.ok && slotRes.pgm && pgmComId) {
+            stateMachine.dispatch(DECK_ACTIONS.SYNC_PPT_RUNTIME, { slot: 'pgm', ...slotRes.pgm, deckId: nextState.pgm.deckId });
           }
         }
       } else if (action === DECK_ACTIONS.PGM_NEXT || action === DECK_ACTIONS.PGM_PREV || action === DECK_ACTIONS.PGM_GOTO) {
-        if (nextState.outputMode === 'ppt' && nextState.pgm.deckId) {
+        const pgmComId = getNativePptSlotDeckId(nextState.pgm);
+        if (nextState.outputMode === 'ppt' && pgmComId) {
           const dir = action === DECK_ACTIONS.PGM_NEXT ? 'next' : action === DECK_ACTIONS.PGM_PREV ? 'prev' : 'goto';
-          const stepRes = await pptEngine.stepSlot({ slot: 'pgm', deckId: nextState.pgm.deckId, direction: dir, slide: nextState.pgm.currentSlide });
+          const stepRes = await pptEngine.stepSlot({ slot: 'pgm', deckId: pgmComId, direction: dir, slide: nextState.pgm.currentSlide });
           if (stepRes && stepRes.ok && stepRes.runtime) {
-            stateMachine.dispatch(DECK_ACTIONS.SYNC_PPT_RUNTIME, { slot: 'pgm', ...stepRes.runtime });
+            stateMachine.dispatch(DECK_ACTIONS.SYNC_PPT_RUNTIME, { slot: 'pgm', ...stepRes.runtime, deckId: nextState.pgm.deckId });
           }
         }
       } else if (action === DECK_ACTIONS.PVW_NEXT || action === DECK_ACTIONS.PVW_PREV || action === DECK_ACTIONS.PVW_GOTO) {
-        if (nextState.pvw.deckId && !nextState.pvwMedia) {
+        const pvwComId = getNativePptSlotDeckId(nextState.pvw);
+        if (pvwComId && !nextState.pvwMedia) {
           const dir = action === DECK_ACTIONS.PVW_NEXT ? 'next' : action === DECK_ACTIONS.PVW_PREV ? 'prev' : 'goto';
-          const stepRes = await pptEngine.stepSlot({ slot: 'pvw', deckId: nextState.pvw.deckId, direction: dir, slide: nextState.pvw.currentSlide });
+          const stepRes = await pptEngine.stepSlot({ slot: 'pvw', deckId: pvwComId, direction: dir, slide: nextState.pvw.currentSlide });
           if (stepRes && stepRes.ok && stepRes.runtime) {
-            stateMachine.dispatch(DECK_ACTIONS.SYNC_PPT_RUNTIME, { slot: 'pvw', ...stepRes.runtime });
+            stateMachine.dispatch(DECK_ACTIONS.SYNC_PPT_RUNTIME, { slot: 'pvw', ...stepRes.runtime, deckId: nextState.pvw.deckId });
           }
         }
       } else if (
@@ -324,14 +1077,106 @@ export async function createPptStageServer({
         action === DECK_ACTIONS.PLAY_MEDIA_PGM ||
         action === DECK_ACTIONS.STOP_MEDIA ||
         action === DECK_ACTIONS.PLAY_AMRTF_PGM ||
-        action === DECK_ACTIONS.PLAY_TEXT_PGM
+        action === DECK_ACTIONS.PLAY_TEXT_PGM ||
+        action === DECK_ACTIONS.PLAY_WEB_PGM
       ) {
-        await pptEngine.setStageMode(nextState.outputMode);
+        const modeRes = await pptEngine.setStageMode(nextState.outputMode);
+        if (modeRes && modeRes.ok && modeRes.pgmHwnd && nextState.outputMode === 'ppt' && nextState.pgm.type === 'ppt' && nextState.pgm.deckId) {
+          stateMachine.dispatch(DECK_ACTIONS.SYNC_PPT_RUNTIME, { slot: 'pgm', deckId: nextState.pgm.deckId, hwnd: modeRes.pgmHwnd });
+        }
       }
     }
 
+    // 📖 大慈恩內建無邊框雙引擎驅動：在 pptEngine.setStageMode('amrtf') 清場後置頂顯示第二螢幕
+    if (nextState.outputMode === 'amrtf' && nextState.activeMedia && nextState.activeMedia.type === 'amrtf') {
+      if (
+        prevOutputMode !== 'amrtf' ||
+        action === DECK_ACTIONS.PLAY_AMRTF_PGM ||
+        action === DECK_ACTIONS.PLAY_MEDIA_PGM ||
+        action === DECK_ACTIONS.CUT_SWAP ||
+        action === DECK_ACTIONS.TOGGLE_BLACK ||
+        action === DECK_ACTIONS.TOGGLE_KV_MODE
+      ) {
+        // 無論是按 CUT 或直接從流程隊列點「🔴 播出」，皆優先套用交接快照或該講次卡片上次記憶的外觀與進度！
+        const handoff = resolveAmrtfCueHandoff(
+          nextState.activeMedia.id,
+          action === DECK_ACTIONS.CUT_SWAP ? pvwHandoffSnapshot : null
+        );
+        await amrtfController.loadAndShow(nextState.activeMedia, { handoffSnapshot: handoff });
+      }
+    }
+
+    // 📖 大慈恩 PVW 獨立無頭靜音預覽引擎：送入預覽即背景預載並截圖，絕不干擾大螢幕 PGM
+    const nextPvwAmrtf = nextState.pvwMedia && nextState.pvwMedia.type === 'amrtf' ? nextState.pvwMedia : null;
+    if (nextPvwAmrtf) {
+      const shouldLoadPvw =
+        prevPvwAmrtfId !== nextPvwAmrtf.id ||
+        action === DECK_ACTIONS.LOAD_AMRTF_PVW ||
+        action === DECK_ACTIONS.LOAD_MEDIA_PVW ||
+        action === DECK_ACTIONS.CUT_SWAP;
+      if (shouldLoadPvw) {
+        const pvwReturnHandoff = resolveAmrtfCueHandoff(
+          nextPvwAmrtf.id,
+          action === DECK_ACTIONS.CUT_SWAP ? pgmHandoffSnapshot : null
+        );
+        if (mockPpt) {
+          await amrtfController.loadPreview(nextPvwAmrtf, { handoffSnapshot: pvwReturnHandoff });
+        } else {
+          amrtfController.loadPreview(nextPvwAmrtf, { handoffSnapshot: pvwReturnHandoff }).catch(() => { });
+          // 多分頁背景靜默預熱：無論 PGM 是否正在播出其他講次，皆可在背景分頁偷載新講次，實現 A ⇄ B 瞬切！
+          amrtfController.prewarmPgm(nextPvwAmrtf).catch(() => { });
+        }
+      }
+    } else if (prevPvwAmrtfId) {
+      amrtfController.pausePreview().catch(() => { });
+    }
+
+    // 🌐 廣論網頁舞台驅動：必須在 pptEngine.setStageMode('web') 清場之後執行，確保無邊框 Chrome 以 Win32 HWND_TOPMOST 置頂於第二螢幕最上層！
+    if (nextState.outputMode === 'web' && nextState.activeMedia && nextState.activeMedia.type === 'web') {
+      if (
+        prevOutputMode !== 'web' ||
+        action === DECK_ACTIONS.PLAY_WEB_PGM ||
+        action === DECK_ACTIONS.PLAY_MEDIA_PGM ||
+        action === DECK_ACTIONS.CUT_SWAP ||
+        action === DECK_ACTIONS.TOGGLE_BLACK ||
+        action === DECK_ACTIONS.TOGGLE_KV_MODE
+      ) {
+        await webStageController.loadAndShow(nextState.activeMedia, {
+          autoplay: Boolean(nextState.webStage?.autoPlayOnCut),
+          zoom: Number(nextState.webStage?.zoom) || 1.0,
+          textSize: nextState.webStage?.textSize || 'large'
+        });
+      }
+    }
+
+    // 🌐 廣論網頁舞台 PVW 獨立無頭靜音預覽引擎：送入預覽即背景預載並截圖，供導播於預覽框捲動與點選
+    const nextPvwWeb = nextState.pvwMedia && nextState.pvwMedia.type === 'web' ? nextState.pvwMedia : null;
+    if (nextPvwWeb) {
+      const shouldLoadWebPvw =
+        prevPvwWebId !== nextPvwWeb.id ||
+        action === DECK_ACTIONS.LOAD_WEB_PVW ||
+        action === DECK_ACTIONS.LOAD_MEDIA_PVW ||
+        action === DECK_ACTIONS.CUT_SWAP;
+      if (shouldLoadWebPvw) {
+        if (mockPpt) {
+          await webStageController.loadPreview(nextPvwWeb, { zoom: Number(nextState.webStage?.zoom) || 1.0 });
+        } else {
+          webStageController.loadPreview(nextPvwWeb, { zoom: Number(nextState.webStage?.zoom) || 1.0 }).catch(() => { });
+        }
+      }
+    }
+
+    stateRev += 1;
     broadcastState();
-    return stateMachine.getState();
+    const finalState = stateMachine.getState();
+    flightRecorder.record('action', String(action), {
+      ms: Date.now() - actionStartMs,
+      fromMode: prevOutputMode,
+      toMode: finalState.outputMode,
+      pgmId: finalState.activeMedia?.id || finalState.pgm?.deckId || null,
+      pvwId: finalState.pvwMedia?.id || finalState.pvw?.deckId || null
+    });
+    return finalState;
   }
 
   const server = http.createServer((req, res) => {
@@ -350,6 +1195,163 @@ export async function createPptStageServer({
       return;
     }
 
+    // 🩺 系統資源健康監控 API（預設零子行程檢查；帶 ?detail=1 才按需掃描子行程記憶體）
+    if (pathname === '/api/system/health' && req.method === 'GET') {
+      const includeDetail = reqUrl.searchParams.get('detail') === '1' || reqUrl.searchParams.get('detail') === 'true';
+      collectSystemHealth({ includeProcessMemory: includeDetail })
+        .then((health) => {
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify(health));
+        })
+        .catch((err) => {
+          res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+        });
+      return;
+    }
+
+    // 🩺 黑盒子觀測與一鍵抓證 API（logs/ 退出時永久保留，7 天自動清理）
+    if (pathname === '/api/diagnostics/live' && req.method === 'GET') {
+      collectSystemHealth({ includeProcessMemory: false })
+        .then((systemHealth) => {
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify(flightRecorder.getLiveSummary({
+            state: stateMachine.getState(),
+            screen: screenInfo,
+            amrtfStatus: amrtfController.getStatus(),
+            webStageStatus: webStageController.getStatus(),
+            wsClientCount: wsClients.size,
+            systemHealth
+          })));
+        })
+        .catch((err) => {
+          res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+        });
+      return;
+    }
+
+    if (pathname === '/api/diagnostics/snapshot' && req.method === 'POST') {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', async () => {
+        try {
+          const parsed = JSON.parse(body || '{}');
+          const systemHealth = await collectSystemHealth({ includeProcessMemory: true });
+          const snap = flightRecorder.captureSnapshot({
+            note: parsed.note || '',
+            state: stateMachine.getState(),
+            screen: screenInfo,
+            amrtfStatus: amrtfController.getStatus(),
+            webStageStatus: webStageController.getStatus(),
+            wsClientCount: wsClients.size,
+            pgmFrame: amrtfController.getPreviewFrame('pgm'),
+            pvwFrame: amrtfController.getPreviewFrame('pvw'),
+            systemHealth
+          });
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify(snap));
+        } catch (err) {
+          flightRecorder.record('diagnostics', 'SNAPSHOT_FAILED', { error: err.message }, 'error');
+          res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+        }
+      });
+      return;
+    }
+
+    if (pathname === '/api/diagnostics/trace/status' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify(flightRecorder.getTraceStatus()));
+      return;
+    }
+
+    if (pathname === '/api/diagnostics/trace/start' && req.method === 'POST') {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', async () => {
+        try {
+          const parsed = JSON.parse(body || '{}');
+          const beforeHealth = await collectSystemHealth({ includeProcessMemory: false });
+          const collectCtx = () => ({
+            state: stateMachine.getState(),
+            screen: screenInfo,
+            amrtfStatus: amrtfController.getStatus(),
+            webStageStatus: webStageController.getStatus(),
+            wsClientCount: wsClients.size,
+            pgmFrame: amrtfController.getPreviewFrame('pgm'),
+            pvwFrame: amrtfController.getPreviewFrame('pvw')
+          });
+          const result = flightRecorder.startTrace({
+            note: parsed.note || '',
+            ...collectCtx(),
+            systemHealth: beforeHealth,
+            onAutoStop: () => {
+              collectSystemHealth({ includeProcessMemory: false })
+                .then((h) => flightRecorder.stopTrace({ ...collectCtx(), systemHealth: h, autoStopped: true }))
+                .catch(() => flightRecorder.stopTrace({ ...collectCtx(), autoStopped: true }));
+            }
+          });
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify(result));
+        } catch (err) {
+          res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+        }
+      });
+      return;
+    }
+
+    if (pathname === '/api/diagnostics/trace/stop' && req.method === 'POST') {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', async () => {
+        try {
+          const parsed = JSON.parse(body || '{}');
+          const systemHealth = await collectSystemHealth({ includeProcessMemory: true });
+          const result = flightRecorder.stopTrace({
+            note: parsed.note || '',
+            state: stateMachine.getState(),
+            screen: screenInfo,
+            amrtfStatus: amrtfController.getStatus(),
+            webStageStatus: webStageController.getStatus(),
+            wsClientCount: wsClients.size,
+            pgmFrame: amrtfController.getPreviewFrame('pgm'),
+            pvwFrame: amrtfController.getPreviewFrame('pvw'),
+            systemHealth
+          });
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify(result));
+        } catch (err) {
+          res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+        }
+      });
+      return;
+    }
+
+    if (pathname === '/api/diagnostics/client-log' && req.method === 'POST') {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', () => {
+        try {
+          const parsed = JSON.parse(body || '{}');
+          flightRecorder.record(
+            parsed.category || 'client',
+            parsed.event || 'CLIENT_EVENT',
+            parsed.detail || {},
+            parsed.level || 'info'
+          );
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: true }));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+        }
+      });
+      return;
+    }
+
     // 全域連鎖優雅退場 API (主控台右上角 X 或按鈕一鍵退出)
     if (pathname === '/api/shutdown' && (req.method === 'POST' || req.method === 'GET')) {
       const noExit = reqUrl.searchParams.get('noExit') === '1';
@@ -359,7 +1361,7 @@ export async function createPptStageServer({
             try {
               server.closeAllConnections?.();
               server.close();
-            } catch {}
+            } catch { }
           });
           res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', Connection: 'close' });
           res.end(JSON.stringify({ ok: true, purged: true, message: 'Graceful shutdown and asset purge completed.' }));
@@ -380,9 +1382,11 @@ export async function createPptStageServer({
         try {
           const { target } = JSON.parse(body || '{}');
           let targetDir = slidesDir;
+          if (target === 'docs') targetDir = docsDir;
           if (target === 'videos') targetDir = videosDir;
           if (target === 'images') targetDir = imagesDir;
           if (target === 'audios') targetDir = audiosDir;
+          if (target === 'library' || target === 'media-pool') targetDir = libraryDir;
           if (target === 'key-visual' || target === 'kv') targetDir = keyVisualDir;
           if (!fs.existsSync(targetDir)) fs.mkdirSync(targetDir, { recursive: true });
           spawn('explorer.exe', [targetDir], { detached: true, stdio: 'ignore' }).unref();
@@ -428,7 +1432,8 @@ export async function createPptStageServer({
       req.on('end', async () => {
         try {
           const { deckId, slide = 1 } = JSON.parse(body || '{}');
-          const result = await pptEngine.getSlideText({ deckId, slide: Number(slide) || 1 });
+          const { comDeckId } = resolveDeckEditContext(deckId);
+          const result = await pptEngine.getSlideText({ deckId: comDeckId, slide: Number(slide) || 1 });
           res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify(result || { ok: false, items: [] }));
         } catch (err) {
@@ -447,17 +1452,24 @@ export async function createPptStageServer({
         try {
           const { deckId, slide = 1, shapeIndex = 1, text = '' } = JSON.parse(body || '{}');
           const sNum = Number(slide) || 1;
+          const { isLib, comDeckId, targetPreviewsDir } = resolveDeckEditContext(deckId);
           const result = await pptEngine.setSlideText({
-            deckId,
+            deckId: comDeckId,
             slide: sNum,
             shapeIndex: Number(shapeIndex) || 1,
             text: String(text ?? ''),
-            previewsDir
+            previewsDir: targetPreviewsDir
           });
-          // 刷新該簡報預覽圖快取時間戳並通知前端
-          stateMachine.setPools({
-            pptPool: poolManager.scanSlides(pptMetaMap)
-          });
+          // 刷新該簡報預覽圖快取時間戳並通知前端（區分當日流程與常用素材池）
+          if (isLib) {
+            stateMachine.setPools({
+              libraryPool: libraryStore.scanAll(libraryPptMetaMap)
+            });
+          } else {
+            stateMachine.setPools({
+              pptPool: poolManager.scanSlides(pptMetaMap)
+            });
+          }
           broadcastState();
           res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify({ ok: Boolean(result?.ok), state: stateMachine.getState() }));
@@ -476,9 +1488,8 @@ export async function createPptStageServer({
       req.on('end', async () => {
         try {
           const { deckId, slide = 1 } = JSON.parse(body || '{}');
-          const deck = stateMachine.findDeck(deckId);
-          const filePath = deck ? path.join(slidesDir, deck.fileName) : '';
-          const result = await pptEngine.openNativeEdit({ deckId, filePath, slide: Number(slide) || 1 });
+          const { comDeckId, filePath } = resolveDeckEditContext(deckId);
+          const result = await pptEngine.openNativeEdit({ deckId: comDeckId, filePath, slide: Number(slide) || 1 });
           res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify({ ok: Boolean(result?.ok), deckId, slide }));
         } catch (err) {
@@ -489,22 +1500,85 @@ export async function createPptStageServer({
       return;
     }
 
-    // PPT 修改區：存檔後一鍵熱重載簡報與重繪全部縮圖
+    // PPT / 文件修改區：存檔後一鍵熱重載簡報/文件與重繪全部縮圖
     if (pathname === '/api/ppt-reload-deck' && req.method === 'POST') {
       let body = '';
       req.on('data', (c) => { body += c; });
       req.on('end', async () => {
         try {
           const { deckId } = JSON.parse(body || '{}');
-          const deck = stateMachine.findDeck(deckId);
-          const filePath = deck ? path.join(slidesDir, deck.fileName) : '';
-          const reloadRes = await pptEngine.reloadDeck({ deckId, filePath, previewsDir });
-          if (reloadRes && reloadRes.ok && reloadRes.meta) {
-            pptMetaMap[deckId] = reloadRes.meta;
+          const { isLib, isDoc, comDeckId, targetPreviewsDir, filePath } = resolveDeckEditContext(deckId);
+          if (isDoc) {
+            const docRes = await docEngine.prepareDocument({
+              docId: comDeckId,
+              filePath,
+              previewDeckDir: path.join(targetPreviewsDir, comDeckId),
+              initialPages: 3,
+              force: true,
+              onBackgroundComplete: (updatedMeta) => {
+                if (isLib) {
+                  libraryDocMetaMap[comDeckId] = updatedMeta;
+                  libraryStore.updateDocMeta(libraryDocMetaMap);
+                  stateMachine.setPools({ libraryPool: libraryStore.scanAll(libraryPptMetaMap, libraryDocMetaMap) });
+                } else {
+                  docMetaMap[comDeckId] = updatedMeta;
+                  stateMachine.setPools({ docPool: poolManager.scanDocs(docMetaMap) });
+                }
+                broadcastState();
+              }
+            });
+            if (!docRes || !docRes.ok) {
+              res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify({ ok: false, code: docRes?.code || 'DOC_RELOAD_FAILED', error: docRes?.error || '文件重載失敗' }));
+              return;
+            }
+            if (isLib) {
+              libraryDocMetaMap[comDeckId] = docRes.meta;
+              libraryStore.updateDocMeta(libraryDocMetaMap);
+              stateMachine.setPools({ libraryPool: libraryStore.scanAll(libraryPptMetaMap, libraryDocMetaMap) });
+            } else {
+              docMetaMap[comDeckId] = docRes.meta;
+              stateMachine.setPools({ docPool: poolManager.scanDocs(docMetaMap) });
+            }
+            broadcastState();
+            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: true, state: stateMachine.getState() }));
+            return;
           }
-          stateMachine.setPools({
-            pptPool: poolManager.scanSlides(pptMetaMap)
-          });
+          const reloadRes = await pptEngine.reloadDeck({ deckId: comDeckId, filePath, previewsDir: targetPreviewsDir });
+          if (isLib) {
+            if (reloadRes && reloadRes.ok && reloadRes.meta) {
+              libraryPptMetaMap[comDeckId] = reloadRes.meta;
+              libraryStore.updatePptMeta(libraryPptMetaMap);
+            }
+            stateMachine.setPools({
+              libraryPool: libraryStore.scanAll(libraryPptMetaMap, libraryDocMetaMap)
+            });
+          } else {
+            if (reloadRes && reloadRes.ok && reloadRes.meta) {
+              pptMetaMap[comDeckId] = reloadRes.meta;
+            }
+            stateMachine.setPools({
+              pptPool: poolManager.scanSlides(pptMetaMap)
+            });
+          }
+          // 若重載之簡報當前掛載於 PGM 或 PVW，同步恢復 COM 雙槽位與對應頁碼
+          const curState = stateMachine.getState();
+          const pgmComId = getNativePptSlotDeckId(curState.pgm);
+          const pvwComId = getNativePptSlotDeckId(curState.pvw);
+          if (pgmComId === comDeckId || pvwComId === comDeckId) {
+            await pptEngine.setSlots({
+              pgmDeckId: pgmComId,
+              pvwDeckId: pvwComId,
+              stageMode: curState.outputMode === 'ppt' ? 'ppt' : 'hidden'
+            });
+            if (pgmComId === comDeckId && curState.pgm?.currentSlide > 1) {
+              await pptEngine.stepSlot({ slot: 'pgm', deckId: comDeckId, direction: 'goto', slide: curState.pgm.currentSlide });
+            }
+            if (pvwComId === comDeckId && curState.pvw?.currentSlide > 1) {
+              await pptEngine.stepSlot({ slot: 'pvw', deckId: comDeckId, direction: 'goto', slide: curState.pvw.currentSlide });
+            }
+          }
           broadcastState();
           res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify({ ok: true, state: stateMachine.getState() }));
@@ -621,7 +1695,7 @@ export async function createPptStageServer({
       if (qFileName) {
         // 二進制原始串流寫檔 (直接 pipe 到磁碟，零 Base64 膨脹，支援幾 GB 檔案)
         let rawDecoded = qFileName;
-        try { rawDecoded = decodeURIComponent(qFileName); } catch {}
+        try { rawDecoded = decodeURIComponent(qFileName); } catch { }
         const safeBaseName = path.basename(rawDecoded)
           .replace(/[<>:"/\\|?*\x00-\x1F]/g, '_')
           .trim();
@@ -632,6 +1706,9 @@ export async function createPptStageServer({
         if (['.pptx', '.ppt', '.ppsx', '.pptm', '.ppsm'].includes(ext)) {
           targetDir = slidesDir;
           fileType = 'ppt';
+        } else if (resolveDocTypeByExt(safeBaseName)) {
+          targetDir = docsDir;
+          fileType = resolveDocTypeByExt(safeBaseName);
         } else if (['.mp4', '.webm', '.mov', '.mkv'].includes(ext)) {
           targetDir = videosDir;
           fileType = 'video';
@@ -666,9 +1743,32 @@ export async function createPptStageServer({
                   console.error('[UploadMedia] PPT 預覽掃描警告:', e.message);
                 }
               }
+            } else if (fileType === 'pdf' || fileType === 'word') {
+              const rawBase = safeBaseName.replace(/\.(pdf|docx|doc)$/i, '');
+              const docId = `${fileType}_${rawBase}`;
+              const docRes = await docEngine.prepareDocument({
+                docId,
+                filePath: targetFilePath,
+                previewDeckDir: path.join(previewsDir, docId),
+                initialPages: 3,
+                force: true,
+                onBackgroundComplete: (updatedMeta) => {
+                  docMetaMap[docId] = updatedMeta;
+                  stateMachine.setPools({ docPool: poolManager.scanDocs(docMetaMap) });
+                  broadcastState();
+                }
+              });
+              if (!docRes || !docRes.ok) {
+                try { fs.rmSync(targetFilePath, { force: true }); } catch {}
+                res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+                res.end(JSON.stringify({ ok: false, code: docRes?.code || 'DOC_ERROR', error: docRes?.error || '文件轉檔失敗' }));
+                return;
+              }
+              docMetaMap[docId] = docRes.meta;
             }
             stateMachine.setPools({
               pptPool: poolManager.scanSlides(pptMetaMap),
+              docPool: poolManager.scanDocs(docMetaMap),
               videoPool: poolManager.scanVideos(),
               imagePool: poolManager.scanImages(),
               audioPool: poolManager.scanAudios()
@@ -714,9 +1814,12 @@ export async function createPptStageServer({
           let targetDir = null;
           let fileType = null;
 
-          if (['.pptx', '.ppt', '.ppsx'].includes(ext)) {
+          if (['.pptx', '.ppt', '.ppsx', '.pptm', '.ppsm'].includes(ext)) {
             targetDir = slidesDir;
             fileType = 'ppt';
+          } else if (resolveDocTypeByExt(safeBaseName)) {
+            targetDir = docsDir;
+            fileType = resolveDocTypeByExt(safeBaseName);
           } else if (['.mp4', '.webm', '.mov', '.mkv'].includes(ext)) {
             targetDir = videosDir;
             fileType = 'video';
@@ -728,7 +1831,7 @@ export async function createPptStageServer({
             fileType = 'audio';
           } else {
             res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-            res.end(JSON.stringify({ ok: false, error: '僅支援 PPT 簡報檔、影片檔、圖片檔或音訊檔' }));
+            res.end(JSON.stringify({ ok: false, error: '僅支援 PPT / PDF / Word 文件檔、影片檔、圖片檔或音訊檔' }));
             return;
           }
 
@@ -737,6 +1840,25 @@ export async function createPptStageServer({
           const matches = dataUrl.match(/^data:([A-Za-z-+\/]+);base64,(.+)$/);
           const buffer = matches ? Buffer.from(matches[2], 'base64') : Buffer.from(dataUrl, 'base64');
           fs.writeFileSync(targetFilePath, buffer);
+
+          if (fileType === 'pdf' || fileType === 'word') {
+            const rawBase = safeBaseName.replace(/\.(pdf|docx|doc)$/i, '');
+            const docId = `${fileType}_${rawBase}`;
+            const docRes = await docEngine.prepareDocument({
+              docId,
+              filePath: targetFilePath,
+              previewDeckDir: path.join(previewsDir, docId),
+              initialPages: 3,
+              force: true
+            });
+            if (!docRes || !docRes.ok) {
+              try { fs.rmSync(targetFilePath, { force: true }); } catch {}
+              res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify({ ok: false, code: docRes?.code || 'DOC_ERROR', error: docRes?.error || '文件轉檔失敗' }));
+              return;
+            }
+            docMetaMap[docId] = docRes.meta;
+          }
 
           await handleAction(DECK_ACTIONS.REFRESH_POOLS);
 
@@ -750,22 +1872,53 @@ export async function createPptStageServer({
       return;
     }
 
-    // 📖 大慈恩手抄稿 (AMRTF-Desk) 鬆耦合橋接 API (Port 9998)
+    // 📖 大慈恩 12 系列原生內建播控與多講次卡片 API (零外部 Port 9998 依賴，並相容外部 Bridge 測試)
     if (pathname === '/api/amrtf/status' && req.method === 'GET') {
+      const baseStatus = (amrtfBridge && amrtfBridge.getState().connected)
+        ? amrtfBridge.getStatus()
+        : amrtfController.getStatus();
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify(amrtfBridge.getStatus()));
+      res.end(JSON.stringify({
+        ...baseStatus,
+        series: AMRTF_SERIES_CATALOG,
+        cues: amrtfCueStore.loadCues()
+      }));
       return;
     }
 
-    if (pathname === '/api/amrtf/command' && req.method === 'POST') {
+    if (pathname === '/api/amrtf-cues' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: true, cues: amrtfCueStore.loadCues(), series: AMRTF_SERIES_CATALOG }));
+      return;
+    }
+
+    if (pathname === '/api/amrtf-cues' && req.method === 'POST') {
       let body = '';
       req.on('data', (chunk) => { body += chunk; });
-      req.on('end', () => {
+      req.on('end', async () => {
         try {
           const parsed = JSON.parse(body || '{}');
-          const result = amrtfBridge.sendCommand(parsed.command, parsed.params || {});
+          const built = buildAmrtfLessonCue({
+            seriesId: parsed.seriesId,
+            lessonInput: parsed.lessonInput,
+            rawUrl: parsed.rawUrl
+          });
+          if (!built.ok || !built.cue) {
+            res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: false, error: built.error || '無法建立大慈恩講次卡片' }));
+            return;
+          }
+          // 選項 A：新卡片自動繼承最後一次調整好的外觀（護眼主題／字級等）
+          const lastAppearance = amrtfCueStore.getLastAppearance() || amrtfController.exportHandoffSnapshot('pvw');
+          const { cue, cues } = amrtfCueStore.addCue(built.cue, { inheritAppearance: lastAppearance });
+          stateMachine.setPools({ amrtfCuePool: cues });
+          if (cue && parsed.sendToPvw !== false) {
+            await handleAction(DECK_ACTIONS.LOAD_AMRTF_PVW, { cueId: cue.id });
+          } else {
+            broadcastState();
+          }
           res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify(result));
+          res.end(JSON.stringify({ ok: true, cue, cues, state: stateMachine.getState() }));
         } catch (err) {
           res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify({ ok: false, error: err.message }));
@@ -774,16 +1927,179 @@ export async function createPptStageServer({
       return;
     }
 
-    if (pathname === '/api/amrtf/launch' && req.method === 'POST') {
-      amrtfBridge.launch().then((result) => {
-        if (result && result.ok && stateMachine.getState().outputMode !== 'amrtf') {
-          scheduleAmrtfStandbyHide();
+    if (pathname.startsWith('/api/amrtf-cues/') && req.method === 'DELETE') {
+      const cueId = decodeURIComponent(pathname.slice('/api/amrtf-cues/'.length));
+      (async () => {
+        try {
+          const prev = stateMachine.getState();
+          const wasActiveInPgm = prev.outputMode === 'amrtf' && prev.activeMedia && prev.activeMedia.id === cueId;
+          const { deleted, cues } = amrtfCueStore.deleteCue(cueId);
+          if (wasActiveInPgm) {
+            await amrtfController.hideAndPause();
+          }
+          stateMachine.setPools({ amrtfCuePool: cues });
+          broadcastState();
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: deleted, deleted, cues, state: stateMachine.getState() }));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
         }
-        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify(result));
-      }).catch((err) => {
-        res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ ok: false, error: err.message }));
+      })();
+      return;
+    }
+
+    if ((pathname === '/api/amrtf/preview/pgm' || pathname === '/api/amrtf/preview/pvw') && req.method === 'GET') {
+      const target = pathname.endsWith('/pvw') ? 'pvw' : 'pgm';
+      const frame = amrtfController.getPreviewFrame(target);
+      if (!frame || !frame.buffer) {
+        res.writeHead(204, { 'Cache-Control': 'no-store, max-age=0' });
+        res.end();
+        return;
+      }
+      res.writeHead(200, {
+        'Content-Type': 'image/jpeg',
+        'Content-Length': frame.buffer.length,
+        'Cache-Control': 'no-store, max-age=0'
+      });
+      res.end(frame.buffer);
+      return;
+    }
+
+    if (pathname === '/api/amrtf/scroll' && req.method === 'POST') {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', async () => {
+        try {
+          const parsed = JSON.parse(body || '{}');
+          const target = parsed.target === 'pgm' ? 'pgm' : 'pvw';
+          const result = await amrtfController.scroll(Number(parsed.deltaY) || 0, target, {
+            pauseAutoScroll: Boolean(parsed.pauseAutoScroll)
+          });
+          persistAmrtfSlotPrefs(target);
+          flightRecorder.record('amrtf', 'SCROLL', { target, deltaY: Number(parsed.deltaY) || 0, scrollY: result.scrollY, pauseAutoScroll: Boolean(parsed.pauseAutoScroll) });
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ...result, state: stateMachine.getState() }));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+        }
+      });
+      return;
+    }
+
+    if (pathname === '/api/amrtf/command' && req.method === 'POST') {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', async () => {
+        try {
+          const parsed = JSON.parse(body || '{}');
+          const target = parsed.target === 'pvw' ? 'pvw' : 'pgm';
+          let result;
+          if (amrtfBridge && amrtfBridge.getState().connected) {
+            result = amrtfBridge.sendCommand(parsed.command, parsed.params || {});
+          } else {
+            result = await amrtfController.sendCommand(parsed.command, parsed.params || {}, target);
+            persistAmrtfSlotPrefs(target);
+          }
+          flightRecorder.record('amrtf', 'COMMAND', { target, command: parsed.command, params: parsed.params || {}, ok: result.ok });
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ...result, state: stateMachine.getState() }));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+        }
+      });
+      return;
+    }
+
+    if (pathname === '/api/amrtf/settings' && req.method === 'POST') {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', async () => {
+        try {
+          const parsed = JSON.parse(body || '{}');
+          const target = parsed.target === 'pvw' ? 'pvw' : 'pgm';
+          const result = await amrtfController.updateSettings(parsed, target);
+          persistAmrtfSlotPrefs(target);
+          flightRecorder.record('amrtf', 'SETTINGS', { target, patch: parsed, ok: result.ok });
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ...result, state: stateMachine.getState() }));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+        }
+      });
+      return;
+    }
+
+    if (pathname === '/api/amrtf/default-style' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: true, defaultStyle: amrtfCueStore.loadDefaultStyle() }));
+      return;
+    }
+
+    if (pathname === '/api/amrtf/default-style' && req.method === 'POST') {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', () => {
+        try {
+          const parsed = JSON.parse(body || '{}');
+          const target = parsed.target === 'pgm' ? 'pgm' : 'pvw';
+          const slotState = amrtfController.getState()[target] || amrtfController.getState();
+          const hasLoadedCue = Boolean(slotState?.activeCueId);
+          const styleInput = {
+            theme: parsed.theme ?? slotState?.theme,
+            fontScale: parsed.fontScale ?? slotState?.fontScale,
+            scrollMode: parsed.scrollMode ?? slotState?.scrollMode,
+            speechMode: parsed.speechMode ?? slotState?.speechMode,
+            showVideoFrame: parsed.showVideoFrame ?? slotState?.showVideoFrame,
+            playbackRate: parsed.playbackRate ?? slotState?.playbackRate,
+            engineType: parsed.engineType ?? (hasLoadedCue ? slotState?.engineType : undefined)
+          };
+          const saved = amrtfCueStore.saveDefaultStyle(styleInput);
+          amrtfController.applyDefaultStyleToIdleSlots(saved);
+          stateMachine.setStyleDefaults({ amrtfDefaultStyle: saved });
+          if (!amrtfWsUrl) {
+            stateMachine.dispatch(DECK_ACTIONS.SYNC_AMRTF_STATE, amrtfController.getState());
+          } else {
+            stateMachine.state.amrtf.connected = false;
+          }
+          broadcastState();
+          flightRecorder.record('amrtf', 'SAVE_DEFAULT_STYLE', { target, defaultStyle: saved });
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: true, defaultStyle: saved, state: stateMachine.getState() }));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+        }
+      });
+      return;
+    }
+
+    // 📝 文字速投卡 API：永久預設樣式讀取與設定 (assets/texts/_default-style.json，重開與更新永久保留)
+    if (pathname === '/api/texts/default-style' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: true, defaultStyle: poolManager.loadTextDefaultStyle() }));
+      return;
+    }
+
+    if (pathname === '/api/texts/default-style' && req.method === 'POST') {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', () => {
+        try {
+          const parsed = JSON.parse(body || '{}');
+          const saved = poolManager.saveTextDefaultStyle(parsed);
+          stateMachine.setStyleDefaults({ textDefaultStyle: saved });
+          broadcastState();
+          flightRecorder.record('text', 'SAVE_DEFAULT_STYLE', { defaultStyle: saved });
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: true, defaultStyle: saved, state: stateMachine.getState() }));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+        }
       });
       return;
     }
@@ -844,7 +2160,7 @@ export async function createPptStageServer({
     if (pathname === '/api/recordings/upload' && req.method === 'POST') {
       const qFileName = reqUrl.searchParams.get('filename') || req.headers['x-file-name'] || `錄音_${Date.now()}.webm`;
       let rawDecoded = qFileName;
-      try { rawDecoded = decodeURIComponent(qFileName); } catch {}
+      try { rawDecoded = decodeURIComponent(qFileName); } catch { }
       let safeBaseName = path.basename(rawDecoded)
         .replace(/[<>:"/\\|?*\x00-\x1F]/g, '_')
         .trim();
@@ -871,6 +2187,60 @@ export async function createPptStageServer({
         res.end(JSON.stringify({ ok: true, recording: created, fileName: safeBaseName, state: stateMachine.getState() }));
       });
       fileStream.on('error', (err) => {
+        res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      });
+      return;
+    }
+
+    // 🔊 Windows 原生 WASAPI Loopback 一鍵靜默系統錄音 / 系統＋麥克風混音 API（免彈分享框）
+    if (pathname === '/api/recordings/system/status' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: true, status: systemRecorder.getStatus() }));
+      return;
+    }
+
+    if (pathname === '/api/recordings/system/start' && req.method === 'POST') {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', async () => {
+        try {
+          const parsed = JSON.parse(body || '{}');
+          const status = await systemRecorder.start({
+            fileName: parsed.fileName || '',
+            mode: parsed.mode === 'system_plus_mic' ? 'system_plus_mic' : 'system'
+          });
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: true, status }));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+        }
+      });
+      return;
+    }
+
+    if (pathname === '/api/recordings/system/stop' && req.method === 'POST') {
+      systemRecorder.stop().then((result) => {
+        if (!result.ok) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify(result));
+          return;
+        }
+        const audioPool = poolManager.scanAudios();
+        stateMachine.setPools({ audioPool });
+        broadcastState();
+        const created = audioPool.find((a) => a.isRecording && a.fileName === result.fileName) || null;
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({
+          ok: true,
+          recording: created,
+          fileName: result.fileName,
+          bytes: result.bytes,
+          mode: result.mode,
+          state: stateMachine.getState()
+        }));
+      }).catch((err) => {
         res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ ok: false, error: err.message }));
       });
@@ -960,8 +2330,9 @@ export async function createPptStageServer({
         try {
           const parsed = JSON.parse(body || '{}');
           const updatedState = await handleAction(parsed.action, parsed.payload || {});
+          stateRev += 1;
           res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ ok: true, state: updatedState }));
+          res.end(JSON.stringify({ ok: true, state: updatedState, rev: stateRev }));
         } catch (err) {
           res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify({ ok: false, error: err.message }));
@@ -970,7 +2341,433 @@ export async function createPptStageServer({
       return;
     }
 
-    // 投影片預覽圖服務 (/previews/<deckId>/slide-<n>.png)
+    // ========================================================================
+    // 🌐 廣論連結產生器與無邊框網頁舞台 API (Lamrim Web Stage)
+    // ========================================================================
+    if (pathname === '/api/web-cues' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: true, cues: webCueStore.loadCues(), webStage: stateMachine.getState().webStage }));
+      return;
+    }
+
+    if (pathname === '/api/web-cues/parse' && req.method === 'POST') {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', () => {
+        try {
+          const parsed = JSON.parse(body || '{}');
+          const items = parseWebCueInput(parsed.rawText || parsed.text || '', {
+            autoplay: Boolean(stateMachine.getState().webStage?.autoPlayOnCut)
+          });
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: true, items }));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+        }
+      });
+      return;
+    }
+
+    if (pathname === '/api/web-cues' && req.method === 'POST') {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', () => {
+        try {
+          const parsed = JSON.parse(body || '{}');
+          const toAdd = Array.isArray(parsed.items) && parsed.items.length > 0
+            ? parsed.items
+            : parseWebCueInput(parsed.rawText || parsed.text || parsed.url || '');
+          if (!toAdd || toAdd.length === 0) {
+            res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: false, error: '未偵測到有效的 http(s) 廣論或 YouTube 連結' }));
+            return;
+          }
+          const { added, cues } = webCueStore.addCues(toAdd);
+          stateMachine.setPools({ webCuePool: cues });
+          broadcastState();
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: true, added, cues, state: stateMachine.getState() }));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+        }
+      });
+      return;
+    }
+
+    if (pathname.startsWith('/api/web-cues/') && req.method === 'DELETE') {
+      const cueId = decodeURIComponent(pathname.slice('/api/web-cues/'.length));
+      (async () => {
+        try {
+          const prev = stateMachine.getState();
+          const wasActiveInPgm = prev.outputMode === 'web' && prev.activeMedia && prev.activeMedia.id === cueId;
+          const { deleted, cues } = webCueStore.deleteCue(cueId);
+          if (wasActiveInPgm) {
+            await webStageController.hideAndPause();
+          }
+          stateMachine.setPools({ webCuePool: cues });
+          broadcastState();
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: deleted, deleted, cues, state: stateMachine.getState() }));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+        }
+      })();
+      return;
+    }
+
+    if ((pathname === '/api/web-stage/preview/pgm' || pathname === '/api/web-stage/preview/pvw') && req.method === 'GET') {
+      const target = pathname.endsWith('/pvw') ? 'pvw' : 'pgm';
+      const frame = webStageController.getPreviewFrame(target);
+      if (!frame || !frame.buffer) {
+        res.writeHead(204, { 'Cache-Control': 'no-store, max-age=0' });
+        res.end();
+        return;
+      }
+      res.writeHead(200, {
+        'Content-Type': 'image/jpeg',
+        'Content-Length': frame.buffer.length,
+        'Cache-Control': 'no-store, max-age=0'
+      });
+      res.end(frame.buffer);
+      return;
+    }
+
+    // 🖱️ 雙監視器 (PVW/PGM) 滑鼠座標穿透點擊與滾輪控制統一中樞（方案 A 分引擎無感注入 ＋ 方案 C 互動鎖硬門禁）
+    if (pathname === '/api/monitor/mouse' && req.method === 'POST') {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', async () => {
+        try {
+          const parsed = JSON.parse(body || '{}');
+          const curState = stateMachine.getState();
+          const decision = resolveMonitorMouseDecision({
+            state: curState,
+            slot: parsed.slot,
+            eventType: parsed.eventType || 'click',
+            normX: parsed.normX,
+            normY: parsed.normY,
+            deltaY: parsed.deltaY,
+            insideContent: parsed.insideContent !== false,
+            hitOverlay: Boolean(parsed.hitOverlay)
+          });
+
+          if (!decision.allowed) {
+            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({
+              ok: false,
+              blocked: true,
+              reason: decision.reason,
+              slot: decision.slot,
+              engine: decision.engine,
+              state: curState
+            }));
+            return;
+          }
+
+          if (decision.action === 'PPT_INTERACTIVE_CLICK') {
+            const slotObj = decision.slot === 'pgm' ? curState.pgm : curState.pvw;
+            const rawDeckId = slotObj?.deckId || null;
+            const comDeckId = resolvePptComDeckId(rawDeckId);
+            const clickRes = await pptEngine.clickSlot({
+              slot: decision.slot,
+              deckId: comDeckId,
+              normX: decision.normX,
+              normY: decision.normY,
+              currentSlide: slotObj?.currentSlide || 1
+            });
+
+            if (clickRes && clickRes.ok && clickRes.hit) {
+              if (clickRes.runtime) {
+                stateMachine.dispatch(DECK_ACTIONS.SYNC_PPT_RUNTIME, {
+                  slot: decision.slot,
+                  ...clickRes.runtime,
+                  deckId: rawDeckId
+                });
+              } else if (clickRes.targetSlide >= 1) {
+                stateMachine.dispatch(
+                  decision.slot === 'pgm' ? DECK_ACTIONS.PGM_GOTO : DECK_ACTIONS.PVW_GOTO,
+                  { slide: clickRes.targetSlide }
+                );
+              }
+              broadcastState();
+
+              // 若為頁內觸發動畫、內嵌媒體或 VB 巨集點擊，執行 +320ms 與 +700ms 雙連拍補幀，讓導播清楚看見畫面即時更新
+              if (!mockPpt && (clickRes.kind === 'window_click' || clickRes.kind === 'run_macro')) {
+                for (const delayMs of [320, 700]) {
+                  const t = setTimeout(async () => {
+                    if (isShuttingDown) return;
+                    try {
+                      const liveCap = await pptEngine.captureSlotLive({ slot: decision.slot, deckId: comDeckId });
+                      if (isShuttingDown) return;
+                      if (liveCap && liveCap.ok && liveCap.runtime) {
+                        const latest = stateMachine.getState();
+                        const latestSlotDeck = decision.slot === 'pgm' ? latest.pgm?.deckId : latest.pvw?.deckId;
+                        if (latestSlotDeck === rawDeckId) {
+                          stateMachine.dispatch(DECK_ACTIONS.SYNC_PPT_RUNTIME, {
+                            slot: decision.slot,
+                            ...liveCap.runtime,
+                            deckId: rawDeckId
+                          });
+                          broadcastState();
+                        }
+                      }
+                    } catch { }
+                  }, delayMs);
+                  if (typeof t.unref === 'function') t.unref();
+                }
+              }
+            }
+
+            flightRecorder.record('monitor', 'PPT_MOUSE_CLICK', {
+              slot: decision.slot,
+              normX: decision.normX,
+              normY: decision.normY,
+              hit: Boolean(clickRes?.hit),
+              kind: clickRes?.kind || 'blank',
+              macroName: clickRes?.macroName || '',
+              targetSlide: clickRes?.targetSlide || 0
+            });
+            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({
+              ok: true,
+              slot: decision.slot,
+              engine: 'ppt',
+              hit: Boolean(clickRes?.hit),
+              kind: clickRes?.kind || 'blank',
+              macroName: clickRes?.macroName || '',
+              targetSlide: clickRes?.targetSlide || 0,
+              state: stateMachine.getState()
+            }));
+            return;
+          }
+
+          if (decision.action === 'AMRTF_CLICK') {
+            const r = await amrtfController.clickAt(decision.normX, decision.normY, decision.slot);
+            persistAmrtfSlotPrefs(decision.slot);
+            if (!amrtfWsUrl) {
+              stateMachine.dispatch(DECK_ACTIONS.SYNC_AMRTF_STATE, amrtfController.getState());
+            }
+            broadcastState();
+            flightRecorder.record('monitor', 'AMRTF_MOUSE_CLICK', {
+              slot: decision.slot,
+              normX: decision.normX,
+              normY: decision.normY,
+              ok: Boolean(r?.ok)
+            });
+            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({
+              ok: Boolean(r?.ok),
+              slot: decision.slot,
+              engine: 'amrtf',
+              normX: decision.normX,
+              normY: decision.normY,
+              state: stateMachine.getState()
+            }));
+            return;
+          }
+
+          if (decision.action === 'AMRTF_WHEEL_SCROLL') {
+            const r = await amrtfController.scroll(decision.deltaY, decision.slot, {
+              pauseAutoScroll: true
+            });
+            persistAmrtfSlotPrefs(decision.slot);
+            if (!amrtfWsUrl) {
+              stateMachine.dispatch(DECK_ACTIONS.SYNC_AMRTF_STATE, amrtfController.getState());
+            }
+            broadcastState();
+            flightRecorder.record('monitor', 'AMRTF_MOUSE_WHEEL', {
+              slot: decision.slot,
+              deltaY: decision.deltaY,
+              scrollY: r?.scrollY,
+              scrollMode: r?.scrollMode
+            });
+            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({
+              ok: Boolean(r?.ok),
+              slot: decision.slot,
+              engine: 'amrtf',
+              scrollY: r?.scrollY ?? 0,
+              scrollMode: r?.scrollMode ?? 0,
+              state: stateMachine.getState()
+            }));
+            return;
+          }
+
+          if (decision.action === 'WEB_CLICK') {
+            const r = await webStageController.clickAt(decision.normX, decision.normY, decision.slot);
+            stateMachine.dispatch(DECK_ACTIONS.SYNC_WEB_STAGE_STATE, webStageController.getState());
+            broadcastState();
+            flightRecorder.record('monitor', 'WEB_MOUSE_CLICK', {
+              slot: decision.slot,
+              normX: decision.normX,
+              normY: decision.normY,
+              ok: Boolean(r?.ok)
+            });
+            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({
+              ok: Boolean(r?.ok),
+              slot: decision.slot,
+              engine: 'web',
+              normX: decision.normX,
+              normY: decision.normY,
+              state: stateMachine.getState()
+            }));
+            return;
+          }
+
+          if (decision.action === 'WEB_WHEEL_SCROLL') {
+            const r = await webStageController.scroll(decision.deltaY, decision.slot, {
+              normX: parsed.normX,
+              normY: parsed.normY
+            });
+            stateMachine.dispatch(DECK_ACTIONS.SYNC_WEB_STAGE_STATE, webStageController.getState());
+            broadcastState();
+            flightRecorder.record('monitor', 'WEB_MOUSE_WHEEL', {
+              slot: decision.slot,
+              deltaY: decision.deltaY,
+              scrollY: r?.scrollY
+            });
+            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({
+              ok: Boolean(r?.ok),
+              slot: decision.slot,
+              engine: 'web',
+              scrollY: r?.scrollY ?? 0,
+              state: stateMachine.getState()
+            }));
+            return;
+          }
+
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: 'Unhandled monitor mouse decision' }));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+        }
+      });
+      return;
+    }
+
+    if (pathname === '/api/web-stage/control' && req.method === 'POST') {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', async () => {
+        try {
+          const { command, deltaSec = 0 } = JSON.parse(body || '{}');
+          let result = { ok: false, error: 'Unknown command' };
+          if (command === 'togglePlay') result = await webStageController.togglePlayPause();
+          else if (command === 'play') result = await webStageController.play();
+          else if (command === 'pause') result = await webStageController.pause();
+          else if (command === 'seek') result = await webStageController.seekRelative(Number(deltaSec) || 0);
+          broadcastState();
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ...result, state: stateMachine.getState() }));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+        }
+      });
+      return;
+    }
+
+    if (pathname === '/api/web-stage/settings' && req.method === 'POST') {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', async () => {
+        try {
+          const parsed = JSON.parse(body || '{}');
+          if (typeof parsed.autoPlayOnCut === 'boolean') {
+            await handleAction(DECK_ACTIONS.SET_WEB_AUTOPLAY, { autoPlayOnCut: parsed.autoPlayOnCut });
+          }
+          if (parsed.zoom !== undefined) {
+            await handleAction(DECK_ACTIONS.SET_WEB_ZOOM, { zoom: Number(parsed.zoom) });
+          }
+          if (parsed.textSize === 'small' || parsed.textSize === 'medium' || parsed.textSize === 'large') {
+            await handleAction(DECK_ACTIONS.SET_WEB_TEXT_SIZE, { textSize: parsed.textSize });
+          }
+          if (parsed.textStep === 'smaller' || parsed.textStep === 'larger') {
+            await webStageController.applyTextSize(parsed.textStep);
+            broadcastState();
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: true, webStage: stateMachine.getState().webStage, state: stateMachine.getState() }));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+        }
+      });
+      return;
+    }
+
+    if (pathname === '/api/web-stage/open-helper' && req.method === 'POST') {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', () => {
+        try {
+          const parsed = JSON.parse(body || '{}');
+          const url = typeof parsed.url === 'string' && /^https?:\/\//i.test(parsed.url)
+            ? parsed.url
+            : 'https://lamrim-study-helper.pages.dev/';
+          const result = webStageController.openHelperWindow(url);
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify(result));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+        }
+      });
+      return;
+    }
+
+    // 🔎 Phase 2 原生廣論查詢 API（頁碼行數 / 原文文字 / 音檔時間 ➔ 建卡並直送 PVW 預覽）
+    if (pathname === '/api/lamrim/query' && req.method === 'POST') {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', async () => {
+        try {
+          const parsed = JSON.parse(body || '{}');
+          const qRes = await lamrimQueryBridge.query(parsed);
+          if (!qRes || !qRes.ok || !qRes.url) {
+            res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: false, error: qRes?.error || '查無對應廣論連結' }));
+            return;
+          }
+          const rawLine = qRes.title ? `${qRes.title}\n${qRes.url}` : qRes.url;
+          const items = parseWebCueInput(rawLine);
+          if (!items.length) {
+            res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: false, error: '回傳連結格式無法解析' }));
+            return;
+          }
+          const { added, cues } = webCueStore.addCues(items);
+          stateMachine.setPools({ webCuePool: cues });
+          const targetCue = added[0];
+          const sendToPvw = parsed.sendToPvw !== false;
+          if (targetCue && sendToPvw) {
+            await handleAction(DECK_ACTIONS.LOAD_WEB_PVW, { cueId: targetCue.id });
+          } else {
+            broadcastState();
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({
+            ok: true,
+            cue: targetCue,
+            summary: qRes.summary || '',
+            cues,
+            state: stateMachine.getState()
+          }));
+        } catch (err) {
+          res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+        }
+      });
+      return;
+    }
+
+    // 投影片與文件預覽圖 / Word 轉出 PDF 服務 (/previews/<deckId>/slide-<n>.png 或 document.pdf)
     if (pathname.startsWith('/previews/')) {
       const rel = pathname.slice('/previews/'.length);
       const resolvedRoot = path.resolve(previewsDir);
@@ -981,9 +2778,54 @@ export async function createPptStageServer({
         res.end('Forbidden');
         return;
       }
-      if (isInsideRoot && fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+      const servePreviewFile = (targetFile) => {
+        const isPdf = targetFile.toLowerCase().endsWith('.pdf');
+        if (isPdf) {
+          const stat = fs.statSync(targetFile);
+          const fileSize = stat.size;
+          const range = req.headers.range;
+          if (range) {
+            const match = /^bytes=(\d*)-(\d*)$/.exec(String(range).trim());
+            if (!match || (match[1] === '' && match[2] === '')) {
+              res.writeHead(416, { 'Content-Range': `bytes */${fileSize}` });
+              res.end();
+              return;
+            }
+            const start = match[1] !== '' ? parseInt(match[1], 10) : 0;
+            const rawEnd = match[2] !== '' ? parseInt(match[2], 10) : fileSize - 1;
+            const end = Math.min(rawEnd, fileSize - 1);
+            if (Number.isNaN(start) || Number.isNaN(end) || start < 0 || start >= fileSize || start > end) {
+              res.writeHead(416, { 'Content-Range': `bytes */${fileSize}` });
+              res.end();
+              return;
+            }
+            res.writeHead(206, {
+              'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+              'Accept-Ranges': 'bytes',
+              'Content-Length': (end - start) + 1,
+              'Content-Type': 'application/pdf',
+              'Cache-Control': 'no-cache'
+            });
+            fs.createReadStream(targetFile, { start, end }).pipe(res);
+            return;
+          }
+          res.writeHead(200, { 'Content-Length': fileSize, 'Content-Type': 'application/pdf', 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-cache' });
+          fs.createReadStream(targetFile).pipe(res);
+          return;
+        }
         res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-cache' });
-        fs.createReadStream(filePath).pipe(res);
+        fs.createReadStream(targetFile).pipe(res);
+      };
+
+      if (isInsideRoot && fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+        servePreviewFile(filePath);
+        return;
+      }
+      // 跨池兜底：若為 _live_*.png 或預覽圖落在常用素材池 (media-pool/previews)，直接串流真實檔案
+      const resolvedLibRoot = path.resolve(libraryStore.previewsDir);
+      const altLibPath = path.resolve(libraryStore.previewsDir, rel);
+      if (altLibPath.startsWith(resolvedLibRoot + path.sep) && fs.existsSync(altLibPath) && fs.statSync(altLibPath).isFile()) {
+        servePreviewFile(altLibPath);
         return;
       }
       const parts = rel.split('/');
@@ -992,6 +2834,56 @@ export async function createPptStageServer({
       const sNum = sMatch ? sMatch[1] : '1';
       res.writeHead(200, { 'Content-Type': 'image/svg+xml; charset=utf-8' });
       res.end(buildFallbackSvg(dId, sNum));
+      return;
+    }
+
+    // 文件原始 PDF 服務 (/docs/<filename>)
+    if (pathname.startsWith('/docs/')) {
+      const fileName = path.basename(pathname);
+      const resolvedRoot = path.resolve(docsDir);
+      const filePath = path.resolve(docsDir, fileName);
+      if (!filePath.startsWith(resolvedRoot + path.sep)) {
+        res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Forbidden');
+        return;
+      }
+      if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+        const stat = fs.statSync(filePath);
+        const fileSize = stat.size;
+        const range = req.headers.range;
+        const ext = path.extname(filePath).toLowerCase();
+        const mime = ext === '.pdf' ? 'application/pdf' : 'application/octet-stream';
+        if (range) {
+          const match = /^bytes=(\d*)-(\d*)$/.exec(String(range).trim());
+          if (!match || (match[1] === '' && match[2] === '')) {
+            res.writeHead(416, { 'Content-Range': `bytes */${fileSize}` });
+            res.end();
+            return;
+          }
+          const start = match[1] !== '' ? parseInt(match[1], 10) : 0;
+          const rawEnd = match[2] !== '' ? parseInt(match[2], 10) : fileSize - 1;
+          const end = Math.min(rawEnd, fileSize - 1);
+          if (Number.isNaN(start) || Number.isNaN(end) || start < 0 || start >= fileSize || start > end) {
+            res.writeHead(416, { 'Content-Range': `bytes */${fileSize}` });
+            res.end();
+            return;
+          }
+          res.writeHead(206, {
+            'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+            'Accept-Ranges': 'bytes',
+            'Content-Length': (end - start) + 1,
+            'Content-Type': mime,
+            'Cache-Control': 'no-cache'
+          });
+          fs.createReadStream(filePath, { start, end }).pipe(res);
+          return;
+        }
+        res.writeHead(200, { 'Content-Length': fileSize, 'Content-Type': mime, 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-cache' });
+        fs.createReadStream(filePath).pipe(res);
+        return;
+      }
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Document Not Found');
       return;
     }
 
@@ -1243,6 +3135,744 @@ export async function createPptStageServer({
       return;
     }
 
+    // =========================================================================
+    // 🗂️ 跨場次永久常用素材池 (Library Media Pool) & 6 宮格快捷盤 API
+    // 實體檔案鎖入 assets/media-pool/，退出系統絕不清除！
+    // =========================================================================
+    if (pathname === '/api/library/upload' && req.method === 'POST') {
+      const qFileName = reqUrl.searchParams.get('filename') || req.headers['x-file-name'];
+      const qBindPad = reqUrl.searchParams.get('bindPad') || req.headers['x-bind-pad'] || '';
+
+      const finalizeLibraryUpload = async (fileType, safeBaseName, targetFilePath) => {
+        if (fileType === 'ppt' && !mockPpt) {
+          try {
+            const libScan = await pptEngine.scanAndExport({
+              slidesDir: libraryStore.slidesDir,
+              previewsDir: libraryStore.previewsDir
+            });
+            if (libScan && libScan.ok && libScan.metadata) {
+              libraryPptMetaMap = libScan.metadata;
+              libraryStore.updatePptMeta(libraryPptMetaMap);
+            }
+          } catch (e) {
+            console.warn('[LibraryUpload] PPT 預覽掃描警告:', e.message);
+          }
+        } else if (fileType === 'pdf' || fileType === 'word') {
+          const rawBase = safeBaseName.replace(/\.(pdf|docx|doc)$/i, '');
+          const rawDocId = `${fileType}_${rawBase}`;
+          const docRes = await docEngine.prepareDocument({
+            docId: rawDocId,
+            filePath: targetFilePath,
+            previewDeckDir: path.join(libraryStore.previewsDir, rawDocId),
+            initialPages: 3,
+            force: true,
+            onBackgroundComplete: (updatedMeta) => {
+              libraryDocMetaMap[rawDocId] = updatedMeta;
+              libraryStore.updateDocMeta(libraryDocMetaMap);
+              stateMachine.setPools({
+                libraryPool: libraryStore.scanAll(libraryPptMetaMap, libraryDocMetaMap)
+              });
+              broadcastState();
+            }
+          });
+          if (!docRes || !docRes.ok) {
+            try { fs.rmSync(targetFilePath, { force: true }); } catch {}
+            const err = new Error(docRes?.error || '文件轉檔失敗');
+            err.code = docRes?.code || 'DOC_ERROR';
+            throw err;
+          }
+          libraryDocMetaMap[rawDocId] = docRes.meta;
+          libraryStore.updateDocMeta(libraryDocMetaMap);
+        }
+        const rawBase = safeBaseName.replace(/\.[^.]+$/, '');
+        const prefixMap = {
+          image: 'lib_img_',
+          video: 'lib_vid_',
+          audio: 'lib_aud_',
+          ppt: 'lib_ppt_',
+          pdf: 'lib_pdf_',
+          word: 'lib_word_'
+        };
+        const libraryId = `${prefixMap[fileType]}${rawBase}`;
+        const padNum = Number(qBindPad);
+        if (Number.isInteger(padNum) && padNum >= 1 && padNum <= 6) {
+          libraryStore.assignPad(padNum, libraryId);
+        }
+        stateMachine.setPools({
+          libraryPool: libraryStore.scanAll(libraryPptMetaMap, libraryDocMetaMap),
+          shotbox: libraryStore.loadShotbox()
+        });
+        broadcastState();
+        return libraryId;
+      };
+
+      if (qFileName) {
+        let rawDecoded = qFileName;
+        try { rawDecoded = decodeURIComponent(qFileName); } catch { }
+        const safeBaseName = path.basename(rawDecoded)
+          .replace(/[<>:"/\\|?*\x00-\x1F]+/g, '_')
+          .replace(/^\.+/, '')
+          .trim();
+        const targetInfo = libraryStore.resolveTargetDirByExt(safeBaseName);
+        if (!targetInfo) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: '不支援的素材檔案格式' }));
+          return;
+        }
+        if (!fs.existsSync(targetInfo.dir)) fs.mkdirSync(targetInfo.dir, { recursive: true });
+        const targetFilePath = path.resolve(targetInfo.dir, safeBaseName);
+        if (!targetFilePath.startsWith(path.resolve(targetInfo.dir) + path.sep)) {
+          res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: '非法的目標檔案路徑' }));
+          return;
+        }
+        const fileStream = fs.createWriteStream(targetFilePath);
+        req.pipe(fileStream);
+        fileStream.on('finish', async () => {
+          try {
+            const libraryId = await finalizeLibraryUpload(targetInfo.type, safeBaseName, targetFilePath);
+            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({
+              ok: true,
+              libraryId,
+              fileType: targetInfo.type,
+              fileName: safeBaseName,
+              state: stateMachine.getState()
+            }));
+          } catch (err) {
+            const status = err && err.code ? 400 : 500;
+            res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: false, code: err?.code, error: err.message }));
+          }
+        });
+        fileStream.on('error', (err) => {
+          res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+        });
+        return;
+      }
+
+      let body = '';
+      req.on('data', (c) => {
+        body += c;
+        if (body.length > 512 * 1024 * 1024) {
+          res.writeHead(413, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: 'Payload Too Large' }));
+          req.destroy();
+        }
+      });
+      req.on('end', async () => {
+        try {
+          const parsed = JSON.parse(body || '{}');
+          const { dataUrl, fileName, bindPad } = parsed;
+          if (!dataUrl || !fileName) {
+            res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: false, error: '缺少 dataUrl 或 fileName' }));
+            return;
+          }
+          const safeBaseName = path.basename(fileName)
+            .replace(/[<>:"/\\|?*\x00-\x1F]+/g, '_')
+            .replace(/^\.+/, '')
+            .trim();
+          const targetInfo = libraryStore.resolveTargetDirByExt(safeBaseName);
+          if (!targetInfo) {
+            res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: false, error: '不支援的素材檔案格式' }));
+            return;
+          }
+          const targetFilePath = path.resolve(targetInfo.dir, safeBaseName);
+          if (!targetFilePath.startsWith(path.resolve(targetInfo.dir) + path.sep)) {
+            res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: false, error: '非法的目標檔案路徑' }));
+            return;
+          }
+          const matches = String(dataUrl).match(/^data:([A-Za-z-+\/]+);base64,(.+)$/);
+          const buffer = matches ? Buffer.from(matches[2], 'base64') : Buffer.from(String(dataUrl), 'base64');
+          fs.writeFileSync(targetFilePath, buffer);
+          const libraryId = await finalizeLibraryUpload(targetInfo.type, safeBaseName, targetFilePath);
+          const padNum = Number(bindPad);
+          if (Number.isInteger(padNum) && padNum >= 1 && padNum <= 6) {
+            libraryStore.assignPad(padNum, libraryId);
+            stateMachine.setPools({ shotbox: libraryStore.loadShotbox() });
+            broadcastState();
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({
+            ok: true,
+            libraryId,
+            fileType: targetInfo.type,
+            fileName: safeBaseName,
+            state: stateMachine.getState()
+          }));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+        }
+      });
+      return;
+    }
+
+    if (pathname === '/api/library/import-item' && req.method === 'POST') {
+      let body = '';
+      req.on('data', (c) => { body += c; });
+      req.on('end', async () => {
+        try {
+          const parsed = JSON.parse(body || '{}');
+          const { type, id, payload, bindPad, customTitle = '' } = parsed;
+          let result = null;
+
+          if (type === 'image' || type === 'video' || type === 'audio' || type === 'ppt' || type === 'pdf' || type === 'word') {
+            const curState = stateMachine.getState();
+            let srcPath = null;
+            let fName = null;
+            let prevSrc = null;
+            if (type === 'image') {
+              const found = (curState.imagePool || []).find((x) => x.id === id);
+              if (found) { fName = found.fileName; srcPath = path.join(imagesDir, found.fileName); }
+            } else if (type === 'video') {
+              const found = (curState.videoPool || []).find((x) => x.id === id);
+              if (found) { fName = found.fileName; srcPath = path.join(videosDir, found.fileName); }
+            } else if (type === 'audio') {
+              const found = (curState.audioPool || []).find((x) => x.id === id);
+              if (found) {
+                fName = found.fileName;
+                srcPath = path.join(found.isRecording ? recordingsDir : audiosDir, found.fileName);
+              }
+            } else if (type === 'ppt') {
+              const found = (curState.pptPool || []).find((x) => x.id === id);
+              if (found) {
+                fName = found.fileName;
+                srcPath = path.join(slidesDir, found.fileName);
+                prevSrc = path.join(previewsDir, found.id);
+              }
+            } else if (type === 'pdf' || type === 'word') {
+              const found = (curState.docPool || []).find((x) => x.id === id);
+              if (found) {
+                fName = found.fileName;
+                srcPath = path.join(docsDir, found.fileName);
+                prevSrc = path.join(previewsDir, found.id);
+              }
+            }
+            result = libraryStore.importPhysicalFile({
+              sourcePath: srcPath,
+              fileName: fName,
+              previewSrcDir: prevSrc,
+              customTitle
+            });
+            if (result.ok && type === 'ppt' && !mockPpt) {
+              try {
+                const libScan = await pptEngine.scanAndExport({
+                  slidesDir: libraryStore.slidesDir,
+                  previewsDir: libraryStore.previewsDir
+                });
+                if (libScan && libScan.ok && libScan.metadata) {
+                  libraryPptMetaMap = libScan.metadata;
+                  libraryStore.updatePptMeta(libraryPptMetaMap);
+                }
+              } catch { }
+            } else if (result.ok && (type === 'pdf' || type === 'word') && fName) {
+              const rawBase = fName.replace(/\.(pdf|docx|doc)$/i, '');
+              const rawDocId = `${type}_${rawBase}`;
+              if (docMetaMap[rawDocId]) {
+                libraryDocMetaMap[rawDocId] = structuredClone(docMetaMap[rawDocId]);
+                libraryStore.updateDocMeta(libraryDocMetaMap);
+              }
+            }
+          } else if (type === 'text') {
+            const curState = stateMachine.getState();
+            const textObj = payload && typeof payload === 'object'
+              ? payload
+              : (curState.textPool || []).find((x) => x.id === id);
+            if (!textObj) {
+              res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify({ ok: false, error: '找不到指定的文字速投卡' }));
+              return;
+            }
+            let audioSrcPath = null;
+            if (textObj.audioFileName || textObj.audioId) {
+              const bound = (curState.audioPool || []).find(
+                (a) => a.id === textObj.audioId || (textObj.audioFileName && a.fileName === textObj.audioFileName)
+              );
+              if (bound) {
+                audioSrcPath = path.join(bound.isRecording ? recordingsDir : audiosDir, bound.fileName);
+              }
+            }
+            result = libraryStore.importCueSnapshot({
+              type: 'text',
+              payload: customTitle ? { ...textObj, title: customTitle } : textObj,
+              sourceAudioPath: audioSrcPath
+            });
+          } else if (type === 'amrtf') {
+            let cueObj = payload && typeof payload === 'object' ? { ...payload } : null;
+            if (!cueObj && id) {
+              const stored = amrtfCueStore.getCue(id);
+              if (stored) cueObj = { ...stored };
+            }
+            if (!cueObj) {
+              res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify({ ok: false, error: '找不到指定的手抄稿講次卡片' }));
+              return;
+            }
+            // 自動擷取最新調整好的外觀與起訖區間快照一併鎖入素材池
+            if (!cueObj.prefs) {
+              const stored = cueObj.id ? amrtfCueStore.getCue(cueObj.id) : null;
+              const liveSnapPvw = amrtfController.exportHandoffSnapshot('pvw');
+              const liveSnapPgm = amrtfController.exportHandoffSnapshot('pgm');
+              if (liveSnapPgm && liveSnapPgm.cueId === cueObj.id) {
+                cueObj.prefs = liveSnapPgm;
+              } else if (liveSnapPvw && liveSnapPvw.cueId === cueObj.id) {
+                cueObj.prefs = liveSnapPvw;
+              } else if (stored && stored.prefs) {
+                cueObj.prefs = stored.prefs;
+              }
+            }
+            if (customTitle) cueObj.title = customTitle;
+            result = libraryStore.importCueSnapshot({ type: 'amrtf', payload: cueObj });
+          } else if (type === 'web') {
+            const curState = stateMachine.getState();
+            const webObj = payload && typeof payload === 'object'
+              ? payload
+              : (curState.webCuePool || []).find((x) => x.id === id);
+            if (!webObj) {
+              res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify({ ok: false, error: '找不到指定的網頁卡片' }));
+              return;
+            }
+            result = libraryStore.importCueSnapshot({
+              type: 'web',
+              payload: customTitle ? { ...webObj, title: customTitle } : webObj
+            });
+          } else if (type === 'overlay') {
+            const ovlObj = payload && typeof payload === 'object'
+              ? { ...payload }
+              : (id ? stateMachine.findOverlayCue(id) : null);
+            if (!ovlObj) {
+              res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify({ ok: false, error: '找不到指定的疊加素材' }));
+              return;
+            }
+            if (customTitle) ovlObj.title = customTitle;
+            result = libraryStore.importCueSnapshot({
+              type: 'overlay',
+              payload: ovlObj,
+              overwriteId: parsed.overwriteId || null
+            });
+          } else {
+            result = { ok: false, error: '不支援的匯入類型' };
+          }
+
+          if (!result || !result.ok) {
+            res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: false, error: result?.error || '存入素材池失敗' }));
+            return;
+          }
+
+          const padNum = Number(bindPad);
+          if (Number.isInteger(padNum) && padNum >= 1 && padNum <= 6) {
+            libraryStore.assignPad(padNum, result.libraryId);
+          }
+
+          stateMachine.setPools({
+            libraryPool: libraryStore.scanAll(libraryPptMetaMap, libraryDocMetaMap),
+            shotbox: libraryStore.loadShotbox()
+          });
+          broadcastState();
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({
+            ok: true,
+            libraryId: result.libraryId,
+            state: stateMachine.getState()
+          }));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+        }
+      });
+      return;
+    }
+
+    if (pathname === '/api/library/push-to-flow' && req.method === 'POST') {
+      let body = '';
+      req.on('data', (c) => { body += c; });
+      req.on('end', async () => {
+        try {
+          const { libraryId } = JSON.parse(body || '{}');
+          const resCopy = libraryStore.copyToRuntimeFlow({
+            libraryId,
+            slidesDir,
+            docsDir,
+            previewsDir,
+            videosDir,
+            imagesDir,
+            audiosDir,
+            poolManager,
+            amrtfCueStore,
+            webCueStore,
+            overlayCueStore
+          });
+          if (!resCopy.ok) {
+            res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify(resCopy));
+            return;
+          }
+          if (resCopy.type === 'ppt') {
+            if (libraryPptMetaMap[resCopy.runtimeId] && !pptMetaMap[resCopy.runtimeId]) {
+              pptMetaMap[resCopy.runtimeId] = structuredClone(libraryPptMetaMap[resCopy.runtimeId]);
+            }
+            const hasFlowThumb = fs.existsSync(path.join(previewsDir, resCopy.runtimeId, 'slide-1.png'));
+            if (!mockPpt && (!resCopy.reused || !pptMetaMap[resCopy.runtimeId] || !hasFlowThumb)) {
+              try {
+                const scanRes = await pptEngine.scanAndExport({ slidesDir, previewsDir });
+                if (scanRes && scanRes.ok && scanRes.metadata) {
+                  pptMetaMap = scanRes.metadata;
+                }
+              } catch { }
+            }
+          } else if (resCopy.type === 'pdf' || resCopy.type === 'word') {
+            if (libraryDocMetaMap[resCopy.runtimeId] && !docMetaMap[resCopy.runtimeId]) {
+              docMetaMap[resCopy.runtimeId] = structuredClone(libraryDocMetaMap[resCopy.runtimeId]);
+            }
+            const hasFlowThumb = fs.existsSync(path.join(previewsDir, resCopy.runtimeId, 'slide-1.png'));
+            if (!hasFlowThumb || !docMetaMap[resCopy.runtimeId]) {
+              const docRes = await docEngine.prepareDocument({
+                docId: resCopy.runtimeId,
+                filePath: path.join(docsDir, resCopy.fileName),
+                previewDeckDir: path.join(previewsDir, resCopy.runtimeId),
+                initialPages: 3
+              });
+              if (docRes && docRes.ok && docRes.meta) {
+                docMetaMap[resCopy.runtimeId] = docRes.meta;
+              }
+            }
+          }
+          stateMachine.setPools({
+            pptPool: poolManager.scanSlides(pptMetaMap),
+            docPool: poolManager.scanDocs(docMetaMap),
+            videoPool: poolManager.scanVideos(),
+            imagePool: poolManager.scanImages(),
+            audioPool: poolManager.scanAudios(),
+            textPool: poolManager.scanTexts(),
+            webCuePool: webCueStore.loadCues(),
+            amrtfCuePool: amrtfCueStore.loadCues(),
+            overlayCuePool: overlayCueStore.loadCues()
+          });
+          broadcastState();
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({
+            ...resCopy,
+            state: stateMachine.getState()
+          }));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+        }
+      });
+      return;
+    }
+
+    if (pathname === '/api/library/rename' && req.method === 'POST') {
+      let body = '';
+      req.on('data', (c) => { body += c; });
+      req.on('end', () => {
+        try {
+          const { libraryId, title } = JSON.parse(body || '{}');
+          const ren = libraryStore.renameItem(libraryId, title);
+          if (!ren.ok) {
+            res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify(ren));
+            return;
+          }
+          stateMachine.setPools({
+            libraryPool: libraryStore.scanAll(libraryPptMetaMap, libraryDocMetaMap)
+          });
+          broadcastState();
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: true, ...ren, state: stateMachine.getState() }));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+        }
+      });
+      return;
+    }
+
+    if (pathname === '/api/library/delete' && req.method === 'POST') {
+      let body = '';
+      req.on('data', (c) => { body += c; });
+      req.on('end', async () => {
+        try {
+          const { libraryId } = JSON.parse(body || '{}');
+          const cur = stateMachine.getState();
+          const wasPgm =
+            (cur.activeMedia && cur.activeMedia.id === libraryId) ||
+            (cur.activeVideo && cur.activeVideo.id === libraryId) ||
+            (cur.pgm && cur.pgm.deckId === libraryId);
+          const del = libraryStore.deleteItem(libraryId);
+          stateMachine.setPools({
+            libraryPool: libraryStore.scanAll(libraryPptMetaMap, libraryDocMetaMap),
+            shotbox: libraryStore.loadShotbox()
+          });
+          if (Array.isArray(cur.pgmOverlays) && cur.pgmOverlays.some((ov) => ov && (ov.id === libraryId || ov.sourceLibraryId === libraryId))) {
+            await handleAction(DECK_ACTIONS.OVERLAY_REMOVE, { slot: 'pgm', id: libraryId });
+          }
+          if (Array.isArray(cur.pvwOverlays) && cur.pvwOverlays.some((ov) => ov && (ov.id === libraryId || ov.sourceLibraryId === libraryId))) {
+            await handleAction(DECK_ACTIONS.OVERLAY_REMOVE, { slot: 'pvw', id: libraryId });
+          }
+          if (wasPgm) {
+            await handleAction(DECK_ACTIONS.STOP_MEDIA);
+          } else {
+            broadcastState();
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: del.deleted, ...del, state: stateMachine.getState() }));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+        }
+      });
+      return;
+    }
+
+    // 常用素材池靜態與 HTTP 206 串流服務 (/media-pool/...)
+    if (pathname.startsWith('/media-pool/')) {
+      const subRel = pathname.slice('/media-pool/'.length);
+      if (subRel.startsWith('previews/')) {
+        const rel = subRel.slice('previews/'.length);
+        const resolvedRoot = path.resolve(libraryStore.previewsDir);
+        const filePath = path.resolve(libraryStore.previewsDir, rel);
+        const isInsideRoot = filePath.startsWith(resolvedRoot + path.sep);
+        if (!isInsideRoot && filePath !== resolvedRoot) {
+          res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('Forbidden');
+          return;
+        }
+        const serveLibPrev = (targetFile) => {
+          if (targetFile.toLowerCase().endsWith('.pdf')) {
+            const stat = fs.statSync(targetFile);
+            const fileSize = stat.size;
+            const range = req.headers.range;
+            if (range) {
+              const match = /^bytes=(\d*)-(\d*)$/.exec(String(range).trim());
+              if (!match || (match[1] === '' && match[2] === '')) {
+                res.writeHead(416, { 'Content-Range': `bytes */${fileSize}` });
+                res.end();
+                return;
+              }
+              const start = match[1] !== '' ? parseInt(match[1], 10) : 0;
+              const rawEnd = match[2] !== '' ? parseInt(match[2], 10) : fileSize - 1;
+              const end = Math.min(rawEnd, fileSize - 1);
+              if (Number.isNaN(start) || Number.isNaN(end) || start < 0 || start >= fileSize || start > end) {
+                res.writeHead(416, { 'Content-Range': `bytes */${fileSize}` });
+                res.end();
+                return;
+              }
+              res.writeHead(206, {
+                'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+                'Accept-Ranges': 'bytes',
+                'Content-Length': (end - start) + 1,
+                'Content-Type': 'application/pdf',
+                'Cache-Control': 'no-cache'
+              });
+              fs.createReadStream(targetFile, { start, end }).pipe(res);
+              return;
+            }
+            res.writeHead(200, { 'Content-Length': fileSize, 'Content-Type': 'application/pdf', 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-cache' });
+            fs.createReadStream(targetFile).pipe(res);
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-cache' });
+          fs.createReadStream(targetFile).pipe(res);
+        };
+        if (isInsideRoot && fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+          serveLibPrev(filePath);
+          return;
+        }
+        const resolvedMainRoot = path.resolve(previewsDir);
+        const altMainPath = path.resolve(previewsDir, rel);
+        if (altMainPath.startsWith(resolvedMainRoot + path.sep) && fs.existsSync(altMainPath) && fs.statSync(altMainPath).isFile()) {
+          serveLibPrev(altMainPath);
+          return;
+        }
+        const parts = rel.split('/');
+        const dId = parts[0] || 'Deck';
+        const sMatch = (parts[1] || '').match(/slide-(\d+)/i);
+        const sNum = sMatch ? sMatch[1] : '1';
+        res.writeHead(200, { 'Content-Type': 'image/svg+xml; charset=utf-8' });
+        res.end(buildFallbackSvg(dId, sNum));
+        return;
+      }
+
+      if (subRel.startsWith('docs/')) {
+        const fileName = path.basename(subRel);
+        const resolvedRoot = path.resolve(libraryStore.docsDir);
+        const filePath = path.resolve(libraryStore.docsDir, fileName);
+        if (!filePath.startsWith(resolvedRoot + path.sep)) {
+          res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('Forbidden');
+          return;
+        }
+        if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+          const stat = fs.statSync(filePath);
+          const fileSize = stat.size;
+          const range = req.headers.range;
+          const ext = path.extname(filePath).toLowerCase();
+          const mime = ext === '.pdf' ? 'application/pdf' : 'application/octet-stream';
+          if (range) {
+            const match = /^bytes=(\d*)-(\d*)$/.exec(String(range).trim());
+            if (!match || (match[1] === '' && match[2] === '')) {
+              res.writeHead(416, { 'Content-Range': `bytes */${fileSize}` });
+              res.end();
+              return;
+            }
+            const start = match[1] !== '' ? parseInt(match[1], 10) : 0;
+            const rawEnd = match[2] !== '' ? parseInt(match[2], 10) : fileSize - 1;
+            const end = Math.min(rawEnd, fileSize - 1);
+            if (Number.isNaN(start) || Number.isNaN(end) || start < 0 || start >= fileSize || start > end) {
+              res.writeHead(416, { 'Content-Range': `bytes */${fileSize}` });
+              res.end();
+              return;
+            }
+            res.writeHead(206, {
+              'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+              'Accept-Ranges': 'bytes',
+              'Content-Length': (end - start) + 1,
+              'Content-Type': mime,
+              'Cache-Control': 'no-cache'
+            });
+            fs.createReadStream(filePath, { start, end }).pipe(res);
+            return;
+          }
+          res.writeHead(200, { 'Content-Length': fileSize, 'Content-Type': mime, 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-cache' });
+          fs.createReadStream(filePath).pipe(res);
+          return;
+        }
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Library Document Not Found');
+        return;
+      }
+
+      if (subRel.startsWith('images/')) {
+        const fileName = path.basename(subRel);
+        const resolvedRoot = path.resolve(libraryStore.imagesDir);
+        const filePath = path.resolve(libraryStore.imagesDir, fileName);
+        if (!filePath.startsWith(resolvedRoot + path.sep)) {
+          res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('Forbidden');
+          return;
+        }
+        if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+          const ext = path.extname(filePath).toLowerCase();
+          let mime = 'image/png';
+          if (ext === '.jpg' || ext === '.jpeg') mime = 'image/jpeg';
+          else if (ext === '.webp') mime = 'image/webp';
+          else if (ext === '.svg') mime = 'image/svg+xml';
+          else if (ext === '.gif') mime = 'image/gif';
+          res.writeHead(200, { 'Content-Type': mime, 'Cache-Control': 'no-cache' });
+          fs.createReadStream(filePath).pipe(res);
+          return;
+        }
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Library Image Not Found');
+        return;
+      }
+
+      if (subRel.startsWith('videos/') || subRel.startsWith('audios/')) {
+        const isVideo = subRel.startsWith('videos/');
+        const baseDir = isVideo ? libraryStore.videosDir : libraryStore.audiosDir;
+        const fileName = path.basename(subRel);
+        const resolvedRoot = path.resolve(baseDir);
+        const filePath = path.resolve(baseDir, fileName);
+        if (!filePath.startsWith(resolvedRoot + path.sep)) {
+          res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('Forbidden');
+          return;
+        }
+        if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+          const stat = fs.statSync(filePath);
+          const fileSize = stat.size;
+          const range = req.headers.range;
+          const ext = path.extname(filePath).toLowerCase();
+          let mime = isVideo ? 'video/mp4' : 'audio/mpeg';
+          if (!isVideo) {
+            if (ext === '.wav') mime = 'audio/wav';
+            else if (ext === '.m4a' || ext === '.aac') mime = 'audio/mp4';
+            else if (ext === '.ogg') mime = 'audio/ogg';
+            else if (ext === '.webm') mime = 'audio/webm';
+            else if (ext === '.flac') mime = 'audio/flac';
+          } else if (ext === '.webm') {
+            mime = 'video/webm';
+          }
+
+          if (req.method === 'HEAD') {
+            res.writeHead(200, {
+              'Content-Length': fileSize,
+              'Content-Type': mime,
+              'Accept-Ranges': 'bytes'
+            });
+            res.end();
+            return;
+          }
+
+          if (range) {
+            const match = /^bytes=(\d*)-(\d*)$/.exec(String(range).trim());
+            if (!match || (match[1] === '' && match[2] === '')) {
+              res.writeHead(416, { 'Content-Range': `bytes */${fileSize}` });
+              res.end();
+              return;
+            }
+            const start = match[1] !== '' ? parseInt(match[1], 10) : 0;
+            const rawEnd = match[2] !== '' ? parseInt(match[2], 10) : fileSize - 1;
+            const end = Math.min(rawEnd, fileSize - 1);
+            if (Number.isNaN(start) || Number.isNaN(end) || start < 0 || start >= fileSize || start > end) {
+              res.writeHead(416, { 'Content-Range': `bytes */${fileSize}` });
+              res.end();
+              return;
+            }
+            const maxChunk = isVideo ? 8 * 1024 * 1024 : fileSize;
+            const reqChunk = (end - start) + 1;
+            const actualEnd = reqChunk > maxChunk ? start + maxChunk - 1 : end;
+            const chunkSize = (actualEnd - start) + 1;
+            res.writeHead(206, {
+              'Content-Range': `bytes ${start}-${actualEnd}/${fileSize}`,
+              'Accept-Ranges': 'bytes',
+              'Content-Length': chunkSize,
+              'Content-Type': mime,
+              'Cache-Control': 'no-store'
+            });
+            const mediaStream = fs.createReadStream(filePath, { start, end: actualEnd });
+            res.on('close', () => mediaStream.destroy());
+            mediaStream.pipe(res);
+          } else if (isVideo) {
+            const defaultEnd = Math.min(2 * 1024 * 1024 - 1, Math.max(0, fileSize - 1));
+            const chunkSize = fileSize > 0 ? defaultEnd + 1 : 0;
+            res.writeHead(206, {
+              'Content-Range': `bytes 0-${defaultEnd}/${fileSize}`,
+              'Content-Length': chunkSize,
+              'Content-Type': mime,
+              'Accept-Ranges': 'bytes',
+              'Cache-Control': 'no-store'
+            });
+            if (fileSize > 0) {
+              fs.createReadStream(filePath, { start: 0, end: defaultEnd }).pipe(res);
+            } else {
+              res.end();
+            }
+          } else {
+            res.writeHead(200, {
+              'Content-Length': fileSize,
+              'Content-Type': mime,
+              'Accept-Ranges': 'bytes'
+            });
+            fs.createReadStream(filePath).pipe(res);
+          }
+          return;
+        }
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Library Media Not Found');
+        return;
+      }
+    }
+
     // 靜態前端資源
     if (pathname === '/' || pathname === '/index.html') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -1274,6 +3904,222 @@ export async function createPptStageServer({
       res.end(fs.readFileSync(path.join(__dirname, 'src', 'core', 'text-deck-logic.mjs'), 'utf8'));
       return;
     }
+    if (pathname === '/core/shotbox-pool-logic.mjs') {
+      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
+      res.end(fs.readFileSync(path.join(__dirname, 'src', 'core', 'shotbox-pool-logic.mjs'), 'utf8'));
+      return;
+    }
+    if (pathname === '/core/virtual-display-logic.mjs') {
+      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
+      res.end(fs.readFileSync(path.join(__dirname, 'src', 'core', 'virtual-display-logic.mjs'), 'utf8'));
+      return;
+    }
+    if (pathname === '/core/monitor-mouse-logic.mjs') {
+      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
+      res.end(fs.readFileSync(path.join(__dirname, 'src', 'core', 'monitor-mouse-logic.mjs'), 'utf8'));
+      return;
+    }
+    if (pathname === '/core/overlay-logic.mjs') {
+      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
+      res.end(fs.readFileSync(path.join(__dirname, 'src', 'core', 'overlay-logic.mjs'), 'utf8'));
+      return;
+    }
+    if (pathname === '/core/doc-deck-logic.mjs') {
+      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
+      res.end(fs.readFileSync(path.join(__dirname, 'src', 'core', 'doc-deck-logic.mjs'), 'utf8'));
+      return;
+    }
+    if (pathname === '/doc-renderer.js') {
+      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
+      res.end(fs.readFileSync(path.join(__dirname, 'public', 'doc-renderer.js'), 'utf8'));
+      return;
+    }
+    if (pathname.startsWith('/vendor/pdfjs/')) {
+      const pdfjsRoot = path.resolve(__dirname, 'node_modules', 'pdfjs-dist');
+      const rel = pathname.slice('/vendor/pdfjs/'.length);
+      let mappedRel = rel;
+      if (rel === 'pdf.mjs') mappedRel = path.join('build', 'pdf.mjs');
+      else if (rel === 'pdf.worker.mjs') mappedRel = path.join('build', 'pdf.worker.mjs');
+      const filePath = path.resolve(pdfjsRoot, mappedRel);
+      if (!filePath.startsWith(pdfjsRoot + path.sep)) {
+        res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Forbidden');
+        return;
+      }
+      if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+        const ext = path.extname(filePath).toLowerCase();
+        let mime = 'application/octet-stream';
+        if (ext === '.mjs' || ext === '.js') mime = 'application/javascript; charset=utf-8';
+        else if (ext === '.json') mime = 'application/json; charset=utf-8';
+        else if (ext === '.bcmap') mime = 'application/octet-stream';
+        res.writeHead(200, { 'Content-Type': mime, 'Cache-Control': 'public, max-age=3600' });
+        fs.createReadStream(filePath).pipe(res);
+        return;
+      }
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('PDF.js Asset Not Found');
+      return;
+    }
+
+    // ========================================================================
+    // ✨ 頂層疊加素材 (DSK Overlay) 流程卡片與診斷 API
+    // ========================================================================
+    if (pathname === '/api/overlay-cues' && req.method === 'POST') {
+      let body = '';
+      req.on('data', (c) => { body += c; });
+      req.on('end', () => {
+        try {
+          const parsed = JSON.parse(body || '{}');
+          const { cue, cues } = overlayCueStore.addCue(parsed.overlay || parsed);
+          stateMachine.setPools({ overlayCuePool: cues });
+          broadcastState();
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: true, cue, cues, state: stateMachine.getState() }));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+        }
+      });
+      return;
+    }
+
+    if (pathname.startsWith('/api/overlay-cues/') && req.method === 'DELETE') {
+      const cueId = decodeURIComponent(pathname.slice('/api/overlay-cues/'.length));
+      (async () => {
+        try {
+          const { deleted, cues } = overlayCueStore.deleteCue(cueId);
+          stateMachine.setPools({ overlayCuePool: cues });
+          await handleAction(DECK_ACTIONS.OVERLAY_REMOVE, { slot: 'pgm', id: cueId });
+          await handleAction(DECK_ACTIONS.OVERLAY_REMOVE, { slot: 'pvw', id: cueId });
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: deleted, deleted, cues, state: stateMachine.getState() }));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+        }
+      })();
+      return;
+    }
+
+    if (pathname === '/api/overlay/prepare-ppt-key' && req.method === 'POST') {
+      let body = '';
+      req.on('data', (c) => { body += c; });
+      req.on('end', async () => {
+        try {
+          const parsed = JSON.parse(body || '{}');
+          const deckId = String(parsed.deckId || '').trim();
+          const found = stateMachine.findDeck(deckId);
+          if (!found) {
+            res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: false, error: '找不到指定的簡報' }));
+            return;
+          }
+          const isLibraryDeck = Boolean(found.isLibraryItem || String(found.id || '').startsWith('lib_ppt_'));
+          const rawDeckId = found.rawDeckId || String(found.id || deckId).replace(/^lib_ppt_/, '');
+          const targetSlidesDir = isLibraryDeck ? libraryStore.slidesDir : slidesDir;
+          const targetPreviewsDir = isLibraryDeck ? libraryStore.previewsDir : previewsDir;
+          const filePath = found.fullPath || (found.fileName ? path.join(targetSlidesDir, found.fileName) : '');
+          if (!mockPpt && filePath && fs.existsSync(filePath)) {
+            await pptEngine.exportDeckAlphaSlides({
+              deckId: rawDeckId,
+              filePath,
+              previewsDir: targetPreviewsDir
+            });
+          }
+          const alpha1Path = path.join(targetPreviewsDir, rawDeckId, 'slide-1-alpha.png');
+          const hasAlphaFiles = fs.existsSync(alpha1Path);
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({
+            ok: true,
+            deckId: found.id,
+            rawDeckId,
+            deckTitle: found.title || found.fileName || rawDeckId,
+            isLibraryDeck,
+            slideCount: Math.max(1, Number(found.slideCount || 1)),
+            hasAlphaFiles
+          }));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+        }
+      });
+      return;
+    }
+
+    if (pathname === '/api/overlay/diagnostics' && req.method === 'GET') {
+      overlayEngine.getDiagnostics().then((diag) => {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify(diag));
+      }).catch((err) => {
+        res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      });
+      return;
+    }
+
+    // 🖥️ 開源虛擬副螢幕一鍵開關與自動部署 API (選項 A 免彈窗秒切 + 右下角防迷路)
+    if (pathname === '/api/virtual-display/status' && req.method === 'GET') {
+      virtualDisplayManager.getStatus().then((status) => {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ...status, screen: currentScreenInfo }));
+      }).catch((err) => {
+        res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: err?.message || 'status_error' }));
+      });
+      return;
+    }
+
+    if (pathname === '/api/virtual-display/enable' && req.method === 'POST') {
+      (async () => {
+        try {
+          flightRecorder.record('user', 'VIRTUAL_DISPLAY_ENABLE', {});
+          const status = await virtualDisplayManager.enable();
+          if (status.ok) {
+            await syncDisplayTopologyAfterChange(status);
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ...status, screen: currentScreenInfo }));
+        } catch (err) {
+          res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: err?.message || 'enable_error' }));
+        }
+      })();
+      return;
+    }
+
+    if (pathname === '/api/virtual-display/disable' && req.method === 'POST') {
+      (async () => {
+        try {
+          flightRecorder.record('user', 'VIRTUAL_DISPLAY_DISABLE', {});
+          const status = await virtualDisplayManager.disable();
+          await syncDisplayTopologyAfterChange(status);
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ...status, screen: currentScreenInfo }));
+        } catch (err) {
+          res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: err?.message || 'disable_error' }));
+        }
+      })();
+      return;
+    }
+
+    if (pathname === '/api/virtual-display/setup' && req.method === 'POST') {
+      (async () => {
+        try {
+          flightRecorder.record('user', 'VIRTUAL_DISPLAY_SETUP', {});
+          const status = await virtualDisplayManager.setupAndEnable();
+          if (status.ok) {
+            await syncDisplayTopologyAfterChange(status);
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ...status, screen: currentScreenInfo }));
+        } catch (err) {
+          res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: err?.message || 'setup_error' }));
+        }
+      })();
+      return;
+    }
 
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('Not Found');
@@ -1286,6 +4132,10 @@ export async function createPptStageServer({
   async function triggerGracefulShutdown({ exitProcess = true, closeHttpServer = true } = {}) {
     if (isShuttingDown) return;
     isShuttingDown = true;
+    cancelPendingBroadcast();
+    stopMacroLiveTicker();
+    stopOverlayPruneTimer();
+    try { loopDelayMonitor.disable(); } catch { }
     console.log('\n🛑 收到退出信號，正在執行全域連鎖優雅銷毀與素材清空 (Graceful Shutdown & Purge)...');
 
     for (const client of wsClients) {
@@ -1296,22 +4146,32 @@ export async function createPptStageServer({
 
     try {
       await pptEngine.shutdown();
+      try { await docEngine.shutdown(); } catch { }
     } catch { }
 
     // 長官指令兜底：確保在退出系統時將 PowerPoint 之 ShowPresenterView 與 UseMonMgr 恢復為 1 (啟用)
     try {
-      if (process.platform === 'win32') {
+      if (!mockPpt && process.platform === 'win32') {
         const restoreScript = `Get-ChildItem "HKCU:\\Software\\Microsoft\\Office" -ErrorAction SilentlyContinue | ForEach-Object { $optPath = Join-Path $_.PSPath "PowerPoint\\Options"; if (Test-Path $optPath) { Set-ItemProperty -Path $optPath -Name "UseMonMgr" -Value 1 -Type DWord -ErrorAction SilentlyContinue; Set-ItemProperty -Path $optPath -Name "ShowPresenterView" -Value 1 -Type DWord -ErrorAction SilentlyContinue } }`;
-        const cp = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', restoreScript], { stdio: 'ignore', windowsHide: true });
-        cp.unref();
+        await new Promise((resolve) => {
+          const cp = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', restoreScript], { stdio: 'ignore', windowsHide: true });
+          const t = setTimeout(() => { try { cp.kill(); } catch { } resolve(); }, 1800);
+          cp.on('exit', () => { clearTimeout(t); resolve(); });
+          cp.on('error', () => { clearTimeout(t); resolve(); });
+        });
       }
     } catch { }
 
     // 正常退場時一併清空 slides, videos, previews, images, audios, key-visual 所有已載入檔案
+    // (防禦：若為 mockPpt 測試且未傳入隔離目錄，避免並行測試誤刪真實 assets/previews)
     try {
-      poolManager.purgeAllAssets([keyVisualDir]);
+      const isDefaultSharedAssets = mockPpt && path.resolve(previewsDir) === path.resolve(path.join(__dirname, 'assets', 'previews'));
+      if (!isDefaultSharedAssets) {
+        poolManager.purgeAllAssets([keyVisualDir]);
+      }
       stateMachine.setPools({
         pptPool: [],
+        docPool: [],
         videoPool: [],
         imagePool: [],
         audioPool: []
@@ -1319,12 +4179,19 @@ export async function createPptStageServer({
       stateMachine.dispatch(DECK_ACTIONS.CLEAR_KEY_VISUAL);
     } catch { }
 
+    try { await docEngine.shutdown(); } catch { }
+
     for (const client of wsClients) {
       try { client.terminate(); } catch { }
     }
     wsClients.clear();
-    try { amrtfBridge.shutdownRemote(); } catch { }
-    try { amrtfBridge.stop(); } catch { }
+    try { await systemRecorder.shutdown(); } catch { }
+    try { if (amrtfBridge) amrtfBridge.stop(); } catch { }
+    try { await amrtfController.stop(); } catch { }
+    try { await webStageController.stop(); } catch { }
+    try { await overlayEngine.shutdown(); } catch { }
+    try { await lamrimQueryBridge.stop(); } catch { }
+    try { await virtualDisplayManager.shutdownRestoreIfNeeded(); } catch { }
 
     if (closeHttpServer) {
       try {
@@ -1351,6 +4218,7 @@ export async function createPptStageServer({
     wsClients.add(ws);
     const reqUrl = req?.url || '';
     const isDesk = reqUrl.includes('client=desk');
+    const isStage = reqUrl.includes('client=stage');
     if (isDesk) {
       activeDeskConnections++;
       if (shutdownTimer) {
@@ -1358,11 +4226,14 @@ export async function createPptStageServer({
         shutdownTimer = null;
       }
     }
+    if (isStage) {
+      activeStageConnections++;
+    }
 
-    if (!mockPpt && reqUrl.includes('client=stage')) {
+    if (!mockPpt && isStage) {
       setTimeout(() => {
         const curMode = stateMachine.getState().outputMode;
-        pptEngine.setStageMode(curMode).catch(() => {});
+        pptEngine.setStageMode(curMode).catch(() => { });
       }, 250);
     }
     ws.send(JSON.stringify({
@@ -1370,15 +4241,19 @@ export async function createPptStageServer({
       data: {
         lanIp: getLanIPv4(),
         port: server.address()?.port || actualPort,
-        screen: screenInfo
+        screen: currentScreenInfo
       }
     }));
     ws.send(JSON.stringify({
       type: 'STATE_UPDATE',
-      data: stateMachine.getState()
+      data: stateMachine.getState(),
+      rev: stateRev
     }));
     ws.on('close', () => {
       wsClients.delete(ws);
+      if (isStage) {
+        activeStageConnections = Math.max(0, activeStageConnections - 1);
+      }
       if (isDesk) {
         activeDeskConnections = Math.max(0, activeDeskConnections - 1);
         if (activeDeskConnections === 0 && !isShuttingDown) {
@@ -1399,16 +4274,44 @@ export async function createPptStageServer({
     port: actualPort,
     stateMachine,
     pptEngine,
-    amrtfBridge,
-    screenInfo,
+    overlayEngine,
+    overlayCueStore,
+    amrtfController,
+    amrtfCueStore,
+    webCueStore,
+    libraryStore,
+    webStageController,
+    lamrimQueryBridge,
+    flightRecorder,
+    virtualDisplayManager,
+    screenInfo: currentScreenInfo,
     handleAction,
+    broadcastState,
     close: async () => {
-      try { amrtfBridge.stop(); } catch { }
+      isShuttingDown = true;
+      cancelPendingBroadcast();
+      stopMacroLiveTicker();
+      stopOverlayPruneTimer();
+      try { loopDelayMonitor.disable(); } catch { }
+      if (shutdownTimer) {
+        clearTimeout(shutdownTimer);
+        shutdownTimer = null;
+      }
+      try { if (flightRecorder.getTraceStatus().active) flightRecorder.stopTrace({ autoStopped: true }); } catch { }
+      try { await systemRecorder.shutdown(); } catch { }
+      try { if (amrtfBridge) amrtfBridge.stop(); } catch { }
+      try { await amrtfController.stop(); } catch { }
+      try { await webStageController.stop(); } catch { }
+      try { await overlayEngine.shutdown(); } catch { }
+      try { await lamrimQueryBridge.stop(); } catch { }
       for (const client of wsClients) {
         try { client.terminate(); } catch { }
       }
       wsClients.clear();
       await pptEngine.shutdown();
+      try { await docEngine.shutdown(); } catch { }
+      try { await virtualDisplayManager.shutdownRestoreIfNeeded(); } catch { }
+      try { server.closeAllConnections?.(); } catch { }
       await new Promise((resolve) => server.close(resolve));
     }
   };
@@ -1487,30 +4390,32 @@ if (process.argv[1] && path.resolve(process.argv[1]).toLowerCase() === __filenam
       if (browser) {
         const stageProfileDir = path.join(os.tmpdir(), 'ppt-stage-deck-stage-profile');
         const deskProfileDir = path.join(os.tmpdir(), 'ppt-stage-deck-desk-profile');
-        // 1. 於第二螢幕開啟零雜訊影片、簡報與黑屏放映艙 (獨立 Profile + Kiosk 真無邊框滿版全螢幕)
-        spawn(browser, [
-          `--user-data-dir=${stageProfileDir}`,
-          '--kiosk',
-          `--window-position=${screenInfo.x},${screenInfo.y}`,
-          `--window-size=${screenInfo.width},${screenInfo.height}`,
-          '--disable-session-crashed-bubble',
-          '--autoplay-policy=no-user-gesture-required',
-          '--disable-backgrounding-occluded-windows',
-          '--disable-renderer-backgrounding',
-          '--disable-features=CalculateNativeWinOcclusion',
-          '--no-first-run',
-          '--no-default-browser-check',
-          '--hide-scrollbars',
-          `http://127.0.0.1:${boundPort}/stage`
-        ], { detached: true, stdio: 'ignore' }).unref();
+        // 1. 若開機時已存在實體或虛擬第二螢幕 (!screenInfo.primary)，於第二螢幕開啟零雜訊放映艙；
+        //    若為單螢幕啟動，則不遮蓋主螢幕，待使用者點擊「啟用虛擬副螢幕」時自動開啟於新螢幕！
+        if (!screenInfo.primary) {
+          spawn(browser, [
+            `--user-data-dir=${stageProfileDir}`,
+            '--kiosk',
+            `--window-position=${screenInfo.x},${screenInfo.y}`,
+            `--window-size=${screenInfo.width},${screenInfo.height}`,
+            '--disable-session-crashed-bubble',
+            '--autoplay-policy=no-user-gesture-required',
+            '--disable-backgrounding-occluded-windows',
+            '--disable-renderer-backgrounding',
+            '--disable-features=CalculateNativeWinOcclusion',
+            '--no-first-run',
+            '--no-default-browser-check',
+            '--hide-scrollbars',
+            `http://127.0.0.1:${boundPort}/stage`
+          ], { detached: true, stdio: 'ignore' }).unref();
+        }
 
-        // 2. 於第一螢幕開啟主控台（啟動前自動為本機獨立 Profile 放行麥克風權限，避免無網址列 --app 視窗遭 Permission denied）
+        // 2. 於第一螢幕開啟主控台（預設最大化鋪滿主螢幕，零桌面干擾）
         ensureDeskProfileMicPermission(deskProfileDir, `http://127.0.0.1:${boundPort}`);
         spawn(browser, [
           `--user-data-dir=${deskProfileDir}`,
           `--app=http://127.0.0.1:${boundPort}`,
-          '--window-position=40,40',
-          '--window-size=1240,800',
+          '--start-maximized',
           '--autoplay-policy=no-user-gesture-required',
           '--disable-backgrounding-occluded-windows',
           '--disable-renderer-backgrounding',

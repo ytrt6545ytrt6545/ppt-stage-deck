@@ -12,6 +12,7 @@ export const DOC_SEGMENT_OVERLAP_RATIO = 0.15;
 export const DOC_MIN_ZOOM = 1.0;
 export const DOC_MAX_ZOOM = 4.0;
 export const DOC_VECTOR_ZOOM_THRESHOLD = 1.5;
+export const DOC_PDF_CACHE_LIMIT = 4;
 
 function toSafeNum(val, fallback) {
   const n = Number(val);
@@ -308,6 +309,21 @@ export function formatDocSegmentBadge(slot) {
     return clickIndex === 0 ? '上半頁 (1/2)' : '下半頁 (2/2)';
   }
   return `分段 ${clickIndex + 1}/${clickCount + 1}`;
+}
+
+export function computeDocVectorBackingCap({
+  containerWidth = 0,
+  containerHeight = 0,
+  devicePixelRatio = 1
+} = {}) {
+  const cw = Math.max(0, toSafeNum(containerWidth, 0));
+  const ch = Math.max(0, toSafeNum(containerHeight, 0));
+  const dpr = clamp(toSafeNum(devicePixelRatio, 1), 1, 3);
+  const maxSide = Math.max(cw, ch);
+  if (cw <= 0 || ch <= 0 || maxSide >= 1400) {
+    return 3600;
+  }
+  return clamp(Math.trunc(Math.ceil(maxSide * dpr * 2.2)), 1280, 3600);
 }
 
 export function buildDocModeSegmentModel(slot) {

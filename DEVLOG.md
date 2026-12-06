@@ -1,5 +1,18 @@
 # PPT Stage Deck - 開發與踩坑日誌 (DEVLOG)
 
+## [v1.3.2] - 2026-12-07 (第 1+2 優先系統資源優化 ＋ `stateRev` 過期回應防倒退守衛 ＋ A+B+C 三合一系統資源健康監控 · `npm test` 102/102 實測全綠)
+### 實作摘要與關鍵修復
+1. **PDF.js 向量渲染降載與快取瘦身 ([doc-deck-logic.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/doc-deck-logic.mjs)、[doc-renderer.js](file:///d:/AI-made/projects/ppt-stage-deck/public/doc-renderer.js))**：
+   - 新增 `computeDocVectorBackingCap` 與 `DOC_PDF_CACHE_LIMIT = 4`：`/stage` 大螢幕維持 `3600` 高清上限，主控台小監看框改依實際容器寬高與 DPR 動態限縮；重用 `scratchCanvas` 並於繪製／清除後歸回 `1x1` 釋放緩衝區，`pdfDocPromiseCache` 改為 LRU 上限 4。
+2. **計時器按需啟停與 `queueMicrotask` 廣播合併 ＋ `stateRev` 防倒退 ([server.mjs](file:///d:/AI-made/projects/ppt-stage-deck/server.mjs)、[app.js](file:///d:/AI-made/projects/ppt-stage-deck/public/app.js))**：
+   - 後端 `overlayPruneTimer`（50ms）改為 `syncOverlayPruneTimer()` 僅在存在自動過場或倒數計時器時運行；前端 DSK `250ms` 跑字與 Popout `1000ms` 視窗檢測皆改為按需啟停。
+   - `broadcastEvent` 於 `wsClients.size === 0` 時跳過序列化，`broadcastState()` 實作 `queueMicrotask` 微批次合併；實測 `e2e-overlay-live-reality.test.mjs` 並行請求偶發舊 HTTP 回應倒退覆蓋問題，新增單調遞增 `stateRev` 序號守衛於 `dispatchAction` 與 WS `STATE_UPDATE` 徹底根除競態。
+3. **A + B + C 三合一系統資源健康監控 ([system-health-logic.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/system-health-logic.mjs)、[flight-recorder.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/flight-recorder.mjs)、[index.html](file:///d:/AI-made/projects/ppt-stage-deck/public/index.html)、[styles.css](file:///d:/AI-made/projects/ppt-stage-deck/public/styles.css))**：
+   - **C + B**：頂部導覽列新增 `#btnSystemHealthPill` 每 15 秒以零子行程 `GET /api/system/health` 更新（記憶體不足或事件迴圈延遲過高自動轉黃／紅燈），點擊展開 `#systemHealthPopover` 才發送 `?detail=1`（3 秒快取 `tasklist` 解析）列出 7 大背景引擎狀態。
+   - **A**：`FlightRecorder` 之 `getLiveSummary` / `captureSnapshot` / `startTrace` / `stopTrace` 自動收錄 `systemHealth` 快照。
+4. **驗證與截圖存證 ([system-health-and-perf.test.mjs](file:///d:/AI-made/projects/ppt-stage-deck/test/system-health-and-perf.test.mjs))**：
+   - 親眼檢視 [system-health-popover.png](file:///d:/AI-made/projects/ppt-stage-deck/artifacts/system-health-popover.png) 確認頂部單行零水平溢位且正常呈現紅燈警示與 7 引擎清單；`e2e-overlay-live-reality.test.mjs` 連跑 2 次通過；`npm test` 執行 103 項：**102 項通過、0 項失敗、1 項跳過**（Exit Code `0`）。
+
 ## [v1.3.1] - 2026-12-06 (新增 PDF / Word 文件「🖥️ 滿版 (`fit-full`)」左右 100% 撐滿 ＋ 上下分段翻頁模式 · `npm test` 99/99 實測全綠)
 ### 實作摘要與驗證
 1. **0-DOM 純邏輯與狀態機擴充 ([doc-deck-logic.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/doc-deck-logic.mjs)、[deck-state-machine.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/deck-state-machine.mjs))**：
