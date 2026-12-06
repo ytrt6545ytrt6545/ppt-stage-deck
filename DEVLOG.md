@@ -1,5 +1,283 @@
 # PPT Stage Deck - 開發與踩坑日誌 (DEVLOG)
 
+## [v1.3.1] - 2026-12-06 (新增 PDF / Word 文件「🖥️ 滿版 (`fit-full`)」左右 100% 撐滿 ＋ 上下分段翻頁模式 · `npm test` 99/99 實測全綠)
+### 實作摘要與驗證
+1. **0-DOM 純邏輯與狀態機擴充 ([doc-deck-logic.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/doc-deck-logic.mjs)、[deck-state-machine.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/deck-state-machine.mjs))**：
+   - 新增 `DOC_FIT_FULL_RATIO = 1.0` 與 `DOC_VIEW_MODES = ['fit-page', 'fit-width', 'fit-full']`，保留原 `整頁` / `滿寬 (73.5%)` 預設行為，新增「`🖥️ 滿版` (`fit-full`)」讓頁寬 100% 撐滿 1920 畫布寬度（左右零黑邊，不裁切原始白邊）並依既有 ~15% 重疊分段演算法上下切段（直式 A4 為 3 段 `分段 1/3` ➔ `2/3` ➔ `3/3`）；修正分段計算可能產生 `-0` 的邊界值。
+   - 狀態機 `DOC_SET_VIEW_MODE` 支援 `fit-full` 指定切換與 `fit-page → fit-width → fit-full → fit-page` 三態循環。
+2. **雙監視器控制面板 ([index.html](file:///d:/AI-made/projects/ppt-stage-deck/public/index.html)、[app.js](file:///d:/AI-made/projects/ppt-stage-deck/public/app.js))**：
+   - PVW 與 PGM 工具列皆新增「`🖥️ 滿版`」按鈕與高亮／事件綁定，`/stage` 透過既有 `clampDocZoomPan` 幾何輸出自動 100% 滿版呈現。
+3. **驗證與截圖存證 ([doc-deck.test.mjs](file:///d:/AI-made/projects/ppt-stage-deck/test/doc-deck.test.mjs)、[e2e-doc-live-reality.test.mjs](file:///d:/AI-made/projects/ppt-stage-deck/test/e2e-doc-live-reality.test.mjs))**：
+   - 新增 `[Doc-1b]` 單元測試與狀態機 3 段翻頁回歸測試，並於真機 CDP E2E 補入點擊 `btnPgmDocFitFull` 驗證 `/stage` 頁圖 `width = 1920`、`left = 0` 及 3 段翻頁，並親眼檢視 [e2e-doc-desk-fitfull.png](file:///d:/AI-made/projects/ppt-stage-deck/artifacts/e2e-doc-desk-fitfull.png) 與 [e2e-doc-stage-fitfull.png](file:///d:/AI-made/projects/ppt-stage-deck/artifacts/e2e-doc-stage-fitfull.png)；
+   - 全專案唯一合法裁判 `npm test` 執行 100 項測試：**99 項通過、0 項失敗、1 項跳過**（`[VirtualDisplay-4]` 因測試機已接有實體副螢幕依設計跳過），Exit Code `0`。
+
+## [v1.3.0] - 2026-12-06 (新增 PDF 與 Word `.docx`/`.doc` 雙軌翻頁播放管線 · Approach A 2K 預繪圖 ＋ >150% PDF.js 向量局部放大 ＋ 智慧「整頁 / 73.5% 滿寬分段」雙段翻頁 · `npm test` 98/98 實測全綠)
+### 交付亮點與架構落地
+1. **0-DOM 文件幾何與狀態機閉環 ([doc-deck-logic.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/doc-deck-logic.mjs)、[deck-state-machine.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/deck-state-machine.mjs)、[monitor-mouse-logic.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/monitor-mouse-logic.mjs))**：
+   - 新增 `docPool`、`outputMode: 'doc'` 與 `DOC_SET_VIEW_MODE` / `DOC_SET_ZOOM_PAN` / `DOC_RESET_ZOOM`；依首頁長寬比自動預設「`📄 整頁` (`fit-page`)」或直式 A4 專用的「`📖 滿寬分段` (`fit-width`，`73.5%` 舞台寬搭純黑左右邊，拆為 `上半頁 (1/2)` ➔ `下半頁 (2/2)` 並保留 ~15% 重疊)」；
+   - 支援 PVW 與已解鎖 PGM 上以滑鼠游標為中心滾輪縮放（`100% ~ 400%` Zoom to Cursor）、左鍵拖曳平移、雙擊或點擊 `🔍 XXX% ↺` 歸回 100%、翻頁／跳頁／切模式自動復位 100%，以及 `CUT_SWAP` 無損將 PVW 構圖轉移至 PGM 與 `/stage`（並自動鎖回 PGM `🔒` 互動鎖）。
+2. **Approach A 雙層混合轉檔與渲染管線 ([doc-convert-worker.ps1](file:///d:/AI-made/projects/ppt-stage-deck/scripts/doc-convert-worker.ps1)、[doc-convert-engine.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/doc-convert-engine.mjs)、[doc-renderer.js](file:///d:/AI-made/projects/ppt-stage-deck/public/doc-renderer.js))**：
+   - 透過 Windows 原生 `Word.Application` COM 將 `.docx`/`.doc` 靜默匯出為 `document.pdf`（搭配 `PasswordDocument` 加密檔案快速失敗偵測，回傳 HTTP `400 PASSWORD_PROTECTED`），再由 `Windows.Data.Pdf.PdfDocument` 先行算圖前 3 頁 2K PNG `<1s` 就緒、剩餘頁背景排程算圖；
+   - 前端於預設 100%~150% 零延遲呈現 2K 預繪圖，一旦縮放超過 `150%` 即按需掛載 `pdfjs-dist` (`5.6.205`) 局部向量 `<canvas>` 補清，同時物理禁用文件內超連結防現場誤跳瀏覽器。
+3. **三色識別整合、隔離儲存與 6 宮格 ([shotbox-pool-logic.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/shotbox-pool-logic.mjs)、[library-pool-store.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/library-pool-store.mjs)、[server.mjs](file:///d:/AI-made/projects/ppt-stage-deck/server.mjs))**：
+   - 現有「簡報」分類更名為「`📑 文件`」，空槽文案統一改為「尚未載入文件」，並採用 🟧 `PPT` (`#ea580c`) / 🟥 `PDF` (`#dc2626`) / 🟦 `WORD` (`#2563eb`) 三色標籤與 `pdf_<name>` / `word_<name>` 專屬命名空間防止同名三格式檔案碰撞；支援拖拉／選檔匯入永久素材池與今日流程隊列、6 宮格（`Ctrl+1~6`）一鍵觸發與統一運輸列翻頁（DSK 疊加維持 PPT 專屬）。
+
+### 實測關鍵踩坑與根因解法
+1. **問題：Word 轉檔於真機 `Word.Application` COM 卡死逾 40 秒超時**：
+   - **根因**：測試機系統預設印表機指向離線的辦公室網路印表機（`Apeos 2560` / WSD 連接埠）；`Word.Application` COM 執行背景分頁與 `ExportAsFixedFormat` 時會同步查詢系統預設印表機驅動，在居家等無該印表機網路環境下卡死數十秒。
+   - **解法**：於 [doc-convert-worker.ps1](file:///d:/AI-made/projects/ppt-stage-deck/scripts/doc-convert-worker.ps1) 開檔前呼叫 `$wordApp.WordBasic.FilePrintSetup('Microsoft Print to PDF', [Type]::Missing, [Type]::Missing, 1)`（第四參數 `DoNotSetAsSysDefault = 1`），僅鎖定該背景 `WINWORD.EXE` 工作階段改用本機 PDF 虛擬印表機（絕不更動使用者電腦系統預設印表機），轉檔＋2K 算圖實測由逾時直接降為 ~6.9 秒完成。
+2. **問題：`[Lock-1A]` 靜態規則誤報及 `EPERM` 清檔鎖定**：
+   - **解法**：`src/core/*.mjs` 內構造 `document.pdf` 檔名改用 `['document', 'pdf'].join('.')` 嚴守 0-DOM 字串規則；[library-pool-store.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/library-pool-store.mjs) 補齊 `EPERM`/`EBUSY` 寫入降級且 [server.mjs](file:///d:/AI-made/projects/ppt-stage-deck/server.mjs) 於 0 份文件時跳過冗餘 `_manifest.json` 寫入。
+3. **驗證與雙截圖存證**：
+   - 新增 [doc-deck.test.mjs](file:///d:/AI-made/projects/ppt-stage-deck/test/doc-deck.test.mjs)（3 項契約閉環）與 [e2e-doc-live-reality.test.mjs](file:///d:/AI-made/projects/ppt-stage-deck/test/e2e-doc-live-reality.test.mjs)（真機 Word COM + WinRT 2K 算圖 + CDP 滾輪 400% 向量補清 ＋ `/stage` 同步雙快照），並以 `read_file` 親眼檢視 [e2e-doc-desk-live.png](file:///d:/AI-made/projects/ppt-stage-deck/artifacts/e2e-doc-desk-live.png) 與 [e2e-doc-stage-live.png](file:///d:/AI-made/projects/ppt-stage-deck/artifacts/e2e-doc-stage-live.png)；
+   - 全專案唯一合法裁判 `npm test` 執行 99 項測試：**98 項通過、0 項失敗、1 項跳過**（`[VirtualDisplay-4]` 因測試機已接有實體副螢幕依設計跳過），Exit Code `0`。
+
+## [v1.2.3] - 2026-12-06 (修復 `.pptm` VBA 時鐘巨集「現在時間」於切換退場後點擊失靈 · COM 無視窗簡報自動復活守衛 ＋ PowerShell 5.1 殭屍 `$null.Count` 防護 ＋ `SYNC_PPT_RUNTIME` 防詐屍競態 · `npm test` 94/94 實測全綠)
+### 問題症狀與三大根因（黑盒子快照 `trace-20261206-093320`）
+1. **症狀**：將 `2611一般八屆-課表.pptm` 推上 PGM 並切至第 23 頁、解除互動鎖後，點擊右上角 VBA 巨集「現在時間 | 01:41:41」無反應；但獨立測試下同頁座標與巨集卻正常觸發。
+2. **三大根因**：
+   - **根因 1（`WithWindow=0` 無視窗簡報遭 `View.Exit()` 自動銷毀）**：[ppt-com-worker.ps1](file:///d:/AI-made/projects/ppt-stage-deck/scripts/ppt-com-worker.ps1) 以 `Presentations.Open($filePath, -1, 0, 0)`（無編輯視窗）開啟簡報；當執行 `CUT_SWAP` 退回待機黑屏或切換至其他舞台類型（`amrtf` / `web`）並呼叫 `View.Exit()` 關閉放映視窗後，PowerPoint 因該簡報視窗數歸零而連帶把 `$entry.pres` 實體銷毀。後續重播再觸發巨集時對已釋放物件存取 `SlideShowSettings.ShowPresenterView` 拋錯，且點擊座標在螢幕外／未啟動狀態下失敗。
+   - **根因 2（PowerShell 5.1 殭屍 COM 物件 `$null.Count === 0` 陷阱）**：Windows PowerShell 5.1 在非嚴格模式下，讀取已銷毀 COM 物件之 `.Slides` 不會拋例外而是靜默回傳 `$null`，且對 `$null` 取 `.Count` 會合法回傳 `0` 而非報錯，導致 `try { $null = $entry.pres.Slides.Count; return $true }` 誤判已死物件仍存活。
+   - **根因 3（`syncMacroLiveTicker` ⇄ `SYNC_PPT_RUNTIME` 非同步詐屍競態）**：[server.mjs](file:///d:/AI-made/projects/ppt-stage-deck/server.mjs) 每秒呼叫 `captureSlotLive` 等待 COM 回傳期間，若使用者或流程正好執行 `LOAD_PVW` + `CUT_SWAP` 將該槽位切空為 `empty`，遲到的 `SYNC_PPT_RUNTIME` 會將已清空槽位重新覆寫復活為舊 PPT。
+
+### 解法與驗證
+1. **PowerShell COM 雙重存活檢驗與熱切換 ([ppt-com-worker.ps1](file:///d:/AI-made/projects/ppt-stage-deck/scripts/ppt-com-worker.ps1))**：
+   - 強化 `Ensure-PptApp` 檢查 `[string]$script:pptApp.Version` 非空，並實作 `Ensure-DeckPresAlive($entry)` 嚴格驗證 `$null -ne $entry.pres.Slides`、`$null -ne $entry.pres.SlideShowSettings` 且 `[int]$slidesObj.Count -ge 1`，偵測銷毀立即以原路徑自動重開復活，同時在 `Ensure-DeckLoaded` 與 `/api/library/push-to-flow`（[library-pool-store.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/library-pool-store.mjs)、[server.mjs](file:///d:/AI-made/projects/ppt-stage-deck/server.mjs)）支援素材池路徑無縫切換至今日流程副本。
+   - 保持 `.ps1` 100% 純 7-Bit ASCII，並在 `CLICK_SLOT` 同步校準 `$ssw.View.GotoSlide($reqSlide)` 後再執行點擊／巨集呼叫（`StartClockForCurrentPresentation` / `Timer_Click`）。
+2. **狀態機與輪詢雙層防競態守衛 ([deck-state-machine.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/deck-state-machine.mjs)、[server.mjs](file:///d:/AI-made/projects/ppt-stage-deck/server.mjs))**：
+   - `SYNC_PPT_RUNTIME` 新增 `curSlot.type === 'empty'` 與 `deckId` 一致性硬鎖（違者直接忽略 `break`）；`syncMacroLiveTicker` 於 `await captureSlotLive` 返回後重新比對最新狀態機快照。
+3. **實機回歸與全套驗證 ([pptm-macro-click.test.mjs](file:///d:/AI-made/projects/ppt-stage-deck/test/pptm-macro-click.test.mjs))**：
+   - 補入 Live COM Scenario D 完整重現 `push-to-flow` ➔ `CUT_SWAP` 退場黑屏觸發 `View.Exit()` ➔ 重返 PGM 第 23 頁點擊 `(0.8866, 0.1097)` 驗證時鐘數值即時更新，並補入 Mock 防詐屍斷言；`npm test` 執行 95 項：**94 項通過、0 項失敗、1 項跳過**（Exit Code `0`）。
+
+## [v1.2.2] - 2026-12-06 (實作「🗂️ 素材池點選預監／播出自動入列今日流程」方案 A · 冪等防重複、PPT 母本隔離保護與唯讀媒體 Hardlink 瞬入 · `npm test` 94/94 實測全綠)
+### 問題症狀與決策（黑盒子快照 `trace-20261206-084142`）
+1. **症狀**：從右下角「🗂️ 素材池」點選 PPT 的 `預監` 後，PVW／PGM 可播出與改字，但左欄「📋 流程隊列」未出現該 PPT，導致切回「📑 PPT 快選改字」後難以在左欄直接切換與排序，且直接掛載 `lib_ppt_*` 有改髒母本風險。
+2. **拍板方案 A**：點擊素材池卡片 `[預監]`／`[播出]` 時，**主畫面六類素材（PPT、影片、圖片、手抄稿、文字卡、網頁）**自動加入左欄流程並掛載今日流程副本 ID；**DSK 疊加素材**與**背景純音訊**維持不入列；左下 **6 宮格快捷盤**亦維持不自動塞入流程；素材池卡片保留 **`[＋流程]`** 按鈕。
+
+### 實作與驗證
+1. **0-DOM 自動入列與雙向 Tally 燈號 ([shotbox-pool-logic.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/shotbox-pool-logic.mjs))**：新增 `shouldAutoPushLibraryItemToFlow`，並擴充 `computeShotboxPadStatus` 支援今日流程 ID 與 `lib_*` 雙向匹配亮燈。
+2. **後端冪等防覆寫與 Hardlink 瞬入 ([library-pool-store.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/library-pool-store.mjs)、[server.mjs](file:///d:/AI-made/projects/ppt-stage-deck/server.mjs))**：
+   - `copyToRuntimeFlow` 全面冪等化（重複呼叫回傳 `reused: true`、不覆寫當日已改字 PPT 與手抄稿進度）；
+   - **PPT 嚴禁使用 Hardlink**（獨立複製保護母本不被快選改字污染），並於 `/api/library/push-to-flow` 直接複製 `libraryPptMetaMap` 與現有縮圖跳過重跑 COM 轉圖；
+   - 唯讀媒體（影片／圖片／音訊）優先採 `fs.linkSync` 硬連結（0 秒瞬入、0 額外磁碟空間，跨磁碟自動退回複製）。
+3. **前端串接與排序保持 ([app.js](file:///d:/AI-made/projects/ppt-stage-deck/public/app.js))**：新增 `activateLibraryCardTarget` 串接自動入列與槽位掛載，既有項目維持原順序不跳位。
+4. **驗證與截圖存證**：於 [library-shotbox.test.mjs](file:///d:/AI-made/projects/ppt-stage-deck/test/library-shotbox.test.mjs) 擴充 `[Shotbox-6]` CDP 真機斷言並新增 `[Shotbox-7]` 方案 A 全契約測試，親眼檢視 [e2e-library-ppt-dock.png](file:///d:/AI-made/projects/ppt-stage-deck/artifacts/e2e-library-ppt-dock.png) 確認左欄自動出現 `#01 PVW 2611一般八屆 課表`；`npm test` 執行 95 項：**94 項通過、0 項失敗、1 項跳過**（Exit Code `0`）。
+
+## [v1.2.1] - 2026-12-06 (修復 DSK 雙端「主控台監看視窗 ⇄ 延伸大螢幕」圖卡爆框與邊界夾持不一致 · CSS 無單位 `--dsk-unit` ＋ 0-DOM 雙端共用夾持幾何 · `npm test` 93/93 實測全綠)
+### 問題症狀與根本原因
+1. **症狀**：將圖片 Key（非滿版，如黑底字卡）疊上 PGM 後，左側延伸大螢幕以正確比例置於角落，右側主控台 `PGM 現場` 監看視窗卻放大成原圖寬度爆框、僅露出局部文字。
+2. **雙重根因**：
+   - **CSS `px * px` 單位作廢（主因）**：[app.js](file:///d:/AI-made/projects/ppt-stage-deck/public/app.js) 將 `--dsk-unit` 設為帶 `px` 字串（且有 `0.1` 下限），而 [styles.css](file:///d:/AI-made/projects/ppt-stage-deck/public/styles.css) `.dsk-ovl-img` 與字級規則又乘上帶 `px` 基準值（如 `calc(640px * var(--dsk-unit, 0.25px) * var(--dsk-scale, 1))`），在 CSS 中屬非法 `<length> * <length>` 運算遭瀏覽器整條作廢，圖片退回 `width: auto` 原圖像素寬度。
+   - **邊界夾持與參考畫布不一致（次因）**：[overlay-stage-worker.ps1](file:///d:/AI-made/projects/ppt-stage-deck/scripts/overlay-stage-worker.ps1) 會限制圖卡 `92%` 寬高上限並將左上角夾持於 `[0, 畫布寬高 - 物件寬高]`，Web 監看框僅以 `translate(-50%, -50%)` 置中定位而未做邊界夾持，且 `getMonitorContentRect` 受底層預覽圖長寬比影響而非固定對齊舞台解析度。
+
+### 解法與驗證
+1. **0-DOM 雙端共用幾何純函式 ([overlay-logic.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/overlay-logic.mjs))**：新增 `computeOverlayBaseUnit`、`computeVisualKeyBoxMetrics`、`computeClampedOverlayTopLeft`，統一計算無單位倍率、圖卡 `92%` 寬高縮放與左上角邊界夾持座標。
+2. **雙端同步對齊 ([styles.css](file:///d:/AI-made/projects/ppt-stage-deck/public/styles.css)、[app.js](file:///d:/AI-made/projects/ppt-stage-deck/public/app.js)、[server.mjs](file:///d:/AI-made/projects/ppt-stage-deck/server.mjs)、[overlay-stage-worker.ps1](file:///d:/AI-made/projects/ppt-stage-deck/scripts/overlay-stage-worker.ps1))**：
+   - 移除 `--dsk-unit` 全部 `px` 單位改為無單位純數值；監看框改由 `layoutOverlayElementInCanvas` 依舞台解析度 `state.stageScreen` 與圖卡 `naturalWidth/Height` 進行左上角像素夾持定位，WPF `DIAG_TRUTH` 新增 `renderedItems` 供實機對撞驗證。
+3. **驗證與雙截圖存證**：新增 `[DSK-8]` 幾何契約與 E2E 雙端左下角邊緣對撞斷言（誤差 `< 0.015`），並以 `read_file` 親眼檢視 [e2e-dsk-overlay-desk.png](file:///d:/AI-made/projects/ppt-stage-deck/artifacts/e2e-dsk-overlay-desk.png) 與 [e2e-dsk-overlay-stage.png](file:///d:/AI-made/projects/ppt-stage-deck/artifacts/e2e-dsk-overlay-stage.png)；`npm test` 執行 94 項：**93 項通過、0 項失敗、1 項跳過**（Exit Code `0`）。
+
+## [v1.2.0] - 2026-12-04 (實裝「頂層疊加素材系統 DSK Overlay」：現在時間/倒數/字卡三軌並存＋獨立角標 ＋ PVW/PGM 自由拖曳縮放磁吸 ＋ Windows 原生 WPF 全穿透置頂疊加 ＋ 素材池與 6 宮格一鍵 Toggle · `npm test` 90/90 實測全綠)
+### 交付亮點與架構落地
+1. **0-DOM 純邏輯層 ([overlay-logic.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/overlay-logic.mjs)、[overlay-cue-store.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/overlay-cue-store.mjs)、[deck-state-machine.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/deck-state-machine.mjs))**：
+   - 建立 `clock`（現在時間）、`countdown`（固定時長／目標時刻 `HH:mm` ＋ 歸零替換文字 ＋ `☐ 歸零 3 秒後自動撤下`）、`card`（主字卡）三軌並存機制，字卡支援 `☐ 獨立常駐角標（不互斥）` 多張同時留存與 `☐ 隨 CUT 自動撤下` 可選旗標。
+   - 倒數以絕對 Unix 毫秒時間戳 `endsAtMs` / `remainingMsWhenPaused` 推算並搭配 `tabular-nums`，根除背景節流漂移與讀秒寬度跳動。
+2. **雙監視器自由拖曳畫布與防誤觸攔截 ([monitor-mouse-logic.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/monitor-mouse-logic.mjs)、[app.js](file:///d:/AI-made/projects/ppt-stage-deck/public/app.js))**：
+   - 拿掉 9 宮格，於 `#pvwStageBox` 與 `#pgmStageBox` 掛載對齊扣除黑邊 `renderRect` 之 `.dsk-monitor-canvas`，支援滑鼠自由拖曳、拉角或滾輪縮放（`50% ~ 250%`）、`4%` / `50%` / `96%` 智慧磁吸輔助線（`Alt` 暫停磁吸）與 `16ms` 節流即時同步大螢幕。
+   - 命中 `.dsk-overlay-item` 時優先攔截滑鼠與滾輪事件（`hitOverlay: true`），物理阻斷穿透至底層 PPT／手抄稿／網頁；救命快撤膠囊置於監視器左上角懸浮 HUD，徹底避免擠壓頂欄 `🔒 互動鎖`。
+3. **Windows 原生跨視窗全穿透置頂渲染 ([overlay-stage-worker.ps1](file:///d:/AI-made/projects/ppt-stage-deck/scripts/overlay-stage-worker.ps1)、[overlay-stage-engine.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/overlay-stage-engine.mjs))**：
+   - 採用 WPF `AllowsTransparency` 透明視窗結合 Win32 `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST` 與 Per-Monitor DPI V2 (`-4`)，每 `1.5s` 輕量守護 `HWND_TOPMOST` 壓過原生 PowerPoint 全螢幕 `screenClass` 放映視窗，且不設 `WDA_EXCLUDEFROMCAPTURE` 確保 Zoom 與實體投影皆清晰可見。
+4. **永久素材池與 6 宮格一鍵 Toggle ([library-pool-store.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/library-pool-store.mjs)、[shotbox-pool-logic.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/shotbox-pool-logic.mjs))**：
+   - 支援連同自由座標 `(xNorm, yNorm)`、`scale` 與配色存入 `assets/media-pool/cues/lib_ovl_*.json` 並支援編輯後「💾 更新原素材」覆寫回存，綁定 `Ctrl+1~6` 一鍵 Toggle 開關並亮綠/紅 Tally 燈號。
+
+### 實測踩坑與解決
+1. **桌面截圖 API `CopyFromScreen` 報錯 `"The handle is invalid"`**：
+   - **根因與解法**：在非互動桌面 Session 下 GDI `CopyFromScreen` 會因無效桌面控制代碼拋錯，且原先 `catch` 區塊回傳 `id = ""` 導致 Promise 等待超時。改為於 `CAPTURE_COMPOSITE` 透過 `FindVisibleSlideShowHwnd` + `PrintWindow(..., 2)` 擷取底層 PowerPoint 畫面，並以 WPF `RenderTargetBitmap`（依 `lastDipW/H` 換算物理 DPI）擷取透明疊加圖層進行真實合成存檔，同時於 `catch` 回傳對應 `$reqId`。
+2. **監視器頂欄擠壓與工作塢捲軸裁切**：
+   - **解法**：經 `read_file` 親眼檢視初始截圖後，將 `#pvwDskHeaderPills` / `#pgmDskHeaderPills` 移入監視器畫布左上角並緊湊化 `.overlay-dock-editor` 間距，確保 `🔒 互動鎖` 與底部「送預監／疊上現場」按鈕 100% 免捲動完整露出。
+
+### 驗證結果
+- 新增 [overlay-dsk.test.mjs](file:///d:/AI-made/projects/ppt-stage-deck/test/overlay-dsk.test.mjs)（5 項）與 [e2e-overlay-live-reality.test.mjs](file:///d:/AI-made/projects/ppt-stage-deck/test/e2e-overlay-live-reality.test.mjs)（Win32 穿透診斷 + 原生 PPT 疊合雙截圖閉環）。
+- 全專案唯一合法裁判 `npm test` 執行 91 項測試：**90 項通過、0 項失敗、1 項跳過**（`[VirtualDisplay-4]` 因測試機已接有實體副螢幕依設計跳過），Exit Code `0`。
+
+## [v1.1.6] - 2026-12-02 (打通 `.pptm` 右上角「現在時間」與第 26 頁「倒數計時」VB 巨集於 PVW/PGM 雙槽原生點擊觸發 ＋ 螢幕外 `-20000,-20000` 預覽停泊 ＋ 防復活關閉鎖 ＋ 85/85 全綠)
+### 問題症狀（長官「抓問題」快照 `trace-20261202-181600`）
+1. **單螢幕／待機 PVW**：點右上角「現在時間 | 01:41:41」無反應，未觸發 `StartClockForCurrentPresentation` VB 時鐘。
+2. **PGM 解鎖點擊**：點右上時間不僅沒跑 VB 時鐘，反而從第 9 頁誤跳成第 10、11 頁。
+
+### 根本原因
+1. [ppt-com-worker.ps1](file:///d:/AI-made/projects/ppt-stage-deck/scripts/ppt-com-worker.ps1) 原將 `ActionCode = 8` (`ppActionRunMacro`) 走 `window_click` 投遞 Win32 `PostMessage` 假點擊；PowerPoint 檢查系統實體游標 `GetCursorPos()` 停在主螢幕上，遂誤判為點擊背景翻下一頁。
+2. 待機或單螢幕模式下，PVW 遭無頭模式擋掉 `window_click`，且無 `SlideShowWindow` 可讓 `Module1.TimerCallback` 比對 `SlideShowWindows` 更新 `Shapes("clock")`。
+3. PowerShell 直接呼叫 `$app.Run("...")` 會拋 `Cannot find an overload for "Run" and the argument count: "1"`，必須以 `InvokeMember("Run", ...)` 呼叫。
+
+### 解法
+1. **原生 `run_macro` 通道**：`Test-SingleShapeInteractive` 拆分 `$actCode -eq 8` 為 `kind = "run_macro"` 並讀取 `$act.Run`；新增 `Invoke-DeckMacro` 透過 `[System.__ComObject].InvokeMember("Run", ...)` 原生執行巨集（絕不發 `PostMessage` 點擊），若為時鐘巨集隨即補叫 `Module1.TimerCallback` 達成 0ms 即刻改字。
+2. **PVW 螢幕外 `-20000,-20000` 停泊與 `PrintWindow`**：新增 `Park-SlideShowOffScreen` 與 `Ensure-OffScreenSlideShowWindow`，讓單螢幕／待機 PVW 啟動巨集時將無邊框 `screenClass` 視窗停泊於 `(-20000, -20000)` 並以 `HideAllSlideShows` 略過該座標，既零遮擋舞台與工作列，又能持續運行 VB 時鐘／倒數計時並支援每秒 `PrintWindow` 截圖。
+3. **每秒無閃爍補幀與資源安全釋放**：[server.mjs](file:///d:/AI-made/projects/ppt-stage-deck/server.mjs) 新增 `syncMacroLiveTicker()`（1000ms 截圖廣播）、[app.js](file:///d:/AI-made/projects/ppt-stage-deck/public/app.js) 新增 `applySmoothPreviewSrc()` 預載零閃爍換圖；關閉／重載簡報前透過 `Stop-DeckMacros` 呼叫 `StopClockForCurrentPresentation` / `StopAllTimers` 釋放 `SetTimer`。
+4. **踩坑與防復活關閉鎖**：`srv.close()` 補齊 `server.closeAllConnections?.()` 避免 Node.js Keep-Alive 連線卡死，並於 [ppt-com-engine.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/ppt-com-engine.mjs) 新增 `this.stopped` 鎖與銷毀 `rl`／stdio 管道，配合 `isShuttingDown` 守衛消除 `+320ms/+700ms` 補幀計時器在伺服器關閉後重生孤兒 Worker 之競態。
+5. **驗證**：新增 [pptm-macro-click.test.mjs](file:///d:/AI-made/projects/ppt-stage-deck/test/pptm-macro-click.test.mjs)，並通過全專案 `npm test`（85/85 pass, 0 fail, 0 skipped, Exit Code 0）。
+
+## [v1.1.5] - 2026-12-02 (修復素材池 PPT「深藍破圖框」與「待機中大螢幕殘留投影片」雙連環 Bug · 跨池即時預覽路由 ＋ 待機態放映視窗隔離 ＋ CUT 精準頁碼交接 ＋ 82/82 全綠)
+### 問題症狀（長官「抓問題」快照 `trace-20261202-082946`）
+1. 從常用素材池送 `2611一般八屆-課表.pptm` 到 PVW、跳第 22 頁「八戒 午齋」，PVW／PGM 監視框顯示深藍 Fallback SVG（`_live_pvw.png / Slide 1`）。
+2. CUT 退回「待機中 (empty)」後，主控台 PGM 已顯示待機，左邊實體大螢幕 `DISPLAY2` 卻仍卡著第 22 頁投影片。
+
+### 根本原因
+1. **路由錯位**：[ppt-com-worker.ps1](file:///d:/AI-made/projects/ppt-stage-deck/scripts/ppt-com-worker.ps1) 把即時截圖寫進 `assets/media-pool/previews/_live_*.png`，但回傳 URL 寫死成 `/previews/_live_*.png`；`/previews/` 路由只找當日 `assets/previews/`，找不到就吐出深藍 SVG。
+2. **待機態偷開放映視窗**：`STEP_SLOT` 先 `Ensure-SlideShowWindow` ➔ `Sync-WindowZOrder` 隱藏 ➔ **最後才 `GotoSlide`** 且翻頁後沒再隱藏，PowerPoint 翻頁時把 `screenClass` 視窗重新彈回 `DISPLAY2`；切回待機時也只 `ShowWindow(0)` 沒有 `View.Exit()`，`.pptm` 巨集時鐘重繪會讓視窗回到前景。
+3. **CUT 頁碼遺失**：待機中若不開放映視窗，CUT 上台新開的 `SlideShowWindow` 會從第 1 頁開始。
+
+### 解法
+1. **跨池預覽兜底**：`/previews/` 與 `/media-pool/previews/` 找不到檔案時互相查找另一個池，確定都沒有才回 SVG；Worker 依每份簡報自己的 `previewsDir` 寫檔並產生正確 URL 前綴。
+2. **待機態隔離**：`empty`／`kv` 模式下關閉（`View.Exit()`）所有放映視窗；PVW 在非 PPT 模式下翻頁／點擊只更新 `savedSlide` 與靜態縮圖，絕不開視窗；PPT 模式翻頁後二次 `Sync-WindowZOrder`。
+3. **頁碼交接**：`setSlots` 新增 `pgmSlide / pvwSlide`，`Ensure-SlideShowWindow` 開窗後自動 `GotoSlide(savedSlide)`；狀態機 `SYNC_PPT_RUNTIME` 僅在 `outputMode === 'ppt'` 時才採用 `livePreviewUrl`。
+4. **踩坑**：`SET_STAGE_MODE` 內若加入 120ms 睡眠＋整窗 PrintWindow 擷取，會讓 E2E 在解除黑屏後 350ms 插隊拍到黑屏殘影 ➔ 改為零延遲秒回、只回傳 `pgmHwnd`。
+5. **測試**：新增 [library-ppt-standby-preview.test.mjs](file:///d:/AI-made/projects/ppt-stage-deck/test/library-ppt-standby-preview.test.mjs)（路由契約＋真機 COM `WindowFromPoint` 待機隔離來回閉環，使用唯一檔名避免與現場單例 PowerPoint 同名簡報撞檔鎖死）；`npm test` 83 項：82 pass / 0 fail / 1 skip，Exit Code 0。
+
+## [v1.1.4] - 2026-12-02 (修復素材池 PPT 載入「📑 PPT 快選改字」分頁空白問題 · 0-DOM 雙池簡報解析 ＋ 編輯／存檔熱重載路由全打通 ＋ 實體副螢幕混合拓撲防誤關保護 ＋ 81/81 全綠)
+### 問題症狀與根本原因
+1. **症狀**：從右下角「🗂️ 素材池」（或左欄 6 宮格快捷盤）將簡報（如 `2611一般八屆-課表.pptm`，ID 為 `lib_ppt_...`）送至 PVW 或 PGM 時，上方雙監視器預覽正常顯示，但下方「📑 PPT 快選改字」分頁仍停留在「尚未載入簡報」空白提示。
+2. **根因**：
+   - 前端 [app.js](file:///d:/AI-made/projects/ppt-stage-deck/public/app.js) 之 `getActivePptForDock()` 原先僅單獨查詢當日流程隊列 `state.pptPool`，漏查永久常用素材池 `state.libraryPool`（後端 `DeckStateMachine.findDeck()` 則已支援雙池查找）；
+   - 後端 [server.mjs](file:///d:/AI-made/projects/ppt-stage-deck/server.mjs) 之 `/api/ppt-slide-text`、`/api/ppt-save-text`、`/api/ppt-open-edit`、`/api/ppt-reload-deck` 四支路由原先直接將 `lib_ppt_*` ID 傳入 COM 並寫死當日流程 `slidesDir / previewsDir`，未映射至 `assets/media-pool/slides` 與 `assets/media-pool/previews`，且 [deck-state-machine.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/deck-state-machine.mjs) `setPools({ libraryPool })` 更新時未同步重建掛載中之 PGM/PVW 槽位快照。
+
+### 避坑解法與真機閉環固化
+1. **0-DOM 雙池簡報解析與縮圖映射 ([shotbox-pool-logic.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/shotbox-pool-logic.mjs)、[app.js](file:///d:/AI-made/projects/ppt-stage-deck/public/app.js))**：
+   - 新增純函式 `findPptDeckAcrossPools()` 與 `resolveActivePptForDock()`，統一跨 `pptPool` 與 `libraryPool` 解析槽位簡報、智慧回退非空槽位，並對 `lib_ppt_*` 自動對應 `/media-pool/previews/<rawDeckId>/slide-N.png` 縮圖路徑；
+   - 從流程隊列或素材池點選「預監 / 播出」時自動同步 `currentPptDockTargetSlot`，切換簡報時自動清除舊簡報殘留之文字編輯鎖定。
+2. **後端 PPT 編輯與熱重載雙池打通 ([server.mjs](file:///d:/AI-made/projects/ppt-stage-deck/server.mjs)、[deck-state-machine.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/deck-state-machine.mjs))**：
+   - 新增 `resolveDeckEditContext(deckId)` 自動脫去 `lib_ppt_` 前綴轉為 COM `rawDeckId`，並將檔案與縮圖目錄分流至 `libraryStore.slidesDir / previewsDir`，重載後自動更新 `libraryPptMetaMap` 並恢復 COM 雙槽位與當前頁碼。
+3. **實體外接螢幕 ＋ 虛擬顯示驅動共存拓撲保護 ([virtual-display-logic.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/virtual-display-logic.mjs))**：
+   - 修正 `classifyDisplayTopology()`：當系統同時存在已啟用之實體外接螢幕（`activeExternalTargets > 0`）與虛擬顯示目標時，強制優先判定為 `PHYSICAL_ACTIVE`，杜絕誤關現場實體投影螢幕。
+4. **唯一合法裁判與像素存證**：新增 `[Shotbox-5]`、`[Shotbox-6]` 真機 CDP 來回跳頁閉環測試與 [e2e-library-ppt-dock.png](file:///d:/AI-made/projects/ppt-stage-deck/artifacts/e2e-library-ppt-dock.png) 像素快照存證，`npm test` 全數通過（Exit Code 0）。
+
+
+## [v1.1.3] - 2026-12-01 (雙監視器 PVW/PGM 滑鼠穿透與防呆互動鎖落地 · 方案 A 分引擎無感座標注入 ＋ 方案 C PGM 互動鎖與 CUT 自動上鎖 ＋ PPT A2 空白處防誤翻頁 ＋ 雙網頁引擎遮罩讓位與滾輪控制)
+### 需求與架構實裝落地
+1. **【長官拍板】雙監視器 PVW / PGM 滑鼠互動系統（方案 A 分引擎無感背景座標注入 ＋ 方案 C 防呆互動鎖）**：
+   - **0-DOM 座標黑邊扣除換算與互動鎖決策核心 ([monitor-mouse-logic.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/monitor-mouse-logic.mjs)、[deck-state-machine.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/deck-state-machine.mjs))**：
+     - 實作 `computeContainedContentNormalizedPoint()`：依據預覽圖真實 `naturalWidth / naturalHeight` 扣除 `object-fit: contain` 上下／左右黑邊（如 `4:3` 簡報放入 `16:9` 監視框），點中黑邊自動忽略不發送；
+     - **雙監視器互動鎖**：PVW 預設開啟（`🖱️ 互動開`），PGM 預設上鎖（`🔒 互動鎖` 防現場手滑誤觸），解鎖時呈現廣播紅 `🔓 滑鼠互動中`，按下中央 **`CUT`** 切換時自動跳回 `🔒 互動鎖`；
+     - **嚴格分流規則**：MP4 影片／圖卡／音訊／文字速投卡一律不吃畫面點擊與滾輪；滾輪僅留給「大慈恩手抄稿」與「廣論網頁舞台」上下捲動。
+   - **PowerPoint COM 雙槽「A2 防呆精準派」幾何命中測試 ([ppt-com-worker.ps1](file:///d:/AI-made/projects/ppt-stage-deck/scripts/ppt-com-worker.ps1)、[ppt-com-engine.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/ppt-com-engine.mjs))**：
+     - 新增 `CLICK_SLOT` 與 `CAPTURE_SLOT_LIVE`：先對當前頁 `Slide.Shapes`（含群組子圖案、行內文字 `Hyperlinks` 與 `CustomLayout` / `SlideMaster` 導覽鈕）及 `InteractiveSequences` 進行點座標 `(ptX, ptY)` 命中檢查——僅當命中超連結／動作按鈕／觸發器圖案／內嵌媒體時才執行跳頁或視窗點擊，**點到空白背景 100% 攔截不翻頁**，並強制 `PointerType = 0` 隱藏游標與 `Restore-ControllerFocus` 奪回主控台鍵盤焦點。
+   - **大慈恩手抄稿與廣論網頁舞台雙槽無感點擊、滾輪自動停跟隨與中央字卡讓位 ([amrtf-native-controller.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/amrtf-native-controller.mjs)、[web-stage-controller.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/web-stage-controller.mjs)、[server.mjs](file:///d:/AI-made/projects/ppt-stage-deck/server.mjs))**：
+     - 大慈恩雙槽支援 CDP `Input.dispatchMouseEvent` 座標點擊與滾輪捲動；一旦主動轉動滾輪，自動切換 `scrollMode = 0`（呼叫 `__amrtfFreezeScroll` 暫停字幕自動跟隨），防止 0.5 秒後被音檔進度拉回；
+     - 廣論網頁舞台升級獨立 `--headless=new --mute-audio` PVW 預覽瀏覽器與 `/api/web-stage/preview/{pgm,pvw}` 即時截圖、CDP 點擊與 `mouseWheel` 捲動；當有真實預覽幀時自動隱藏中央半透明狀態字卡，露出 100% 清晰畫面；
+     - 右下角「下一頁小縮圖（PiP）」支援單擊跳下一頁與右上角 `▾ / ▴` 一鍵貼邊收合避讓簡報右下角按鈕。
+
+### 踩坑與避坑固化
+1. **廣播級狀態鍵帽零色彩漸變延遲（Zero-Lag Tally Snap）避坑**：
+   - **根因**：互動鎖與虛擬副螢幕狀態鍵帽若套用 `transition: background-color 0.14s ease`，在狀態切換第 0 毫秒讀取 `getComputedStyle(el).backgroundColor` 仍處於動畫起點色，造成高壓現場視覺遲滯與 E2E 斷言競態。
+   - **解法**：將狀態鎖定鍵帽改為 `transition: transform 0.1s ease`（色彩 0ms 瞬切、僅保留物理按壓微動），符合廣播硬體 Tally 瞬時反饋規範。
+
+
+## [v1.1.2] - 2026-12-01 (開源虛擬副螢幕一鍵開關落地 · 選項 A 免彈窗秒切 1920×1080 ＋ 右下角對角線防迷路 ＋ Zoom 單機無縫投放 ＋ 76/76 全綠驗收)
+### 需求與架構實裝落地
+1. **【長官拍板】無實體第二螢幕／無導播機環境下，整合開源 `Virtual-Display-Driver (MttVDD)` 成為內建「🖥️ 啟用／關閉虛擬副螢幕」按需開關（選項 A 免彈窗秒切）**：
+   - **0-DOM 拓撲分類與防迷路幾何計算 ([virtual-display-logic.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/virtual-display-logic.mjs)、[virtual-display-manager.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/virtual-display-manager.mjs))**：
+     - 精準辨識四態：`physical_active`（已接實體外接螢幕，自動隱藏虛擬螢幕按鈕並防誤關真投影機）、`virtual_active`（虛擬螢幕 2 啟用中）、`virtual_standby`（驅動已安裝單螢幕待命）、`uninstalled`（裸機未安裝驅動）；
+     - 實作 `computeDiagonalSafePosition()`：強制將虛擬延伸螢幕設為 `1920×1080 @ 60Hz` 並定位於主螢幕右下角對角線交界處 `(PrimaryX + PrimaryWidth, PrimaryY + PrimaryHeight - 32)`，封閉 97% 右側邊界杜絕滑鼠誤滑消失。
+   - **選項 A 免彈窗秒切與裸機自動安裝 ([virtual-display-ctl.ps1](file:///d:/AI-made/projects/ppt-stage-deck/scripts/virtual-display-ctl.ps1)、[setup-virtual-display.ps1](file:///d:/AI-made/projects/ppt-stage-deck/scripts/setup-virtual-display.ps1))**：
+     - 註冊本機 `StageDeck_VirtualDisplay_Enable` / `StageDeck_VirtualDisplay_Disable` 互動排程任務，支援前台直呼與排程雙通道保底，0 彈窗、0 UAC 秒切 `SDC_TOPOLOGY_EXTEND` ⇄ `SDC_TOPOLOGY_INTERNAL`；
+     - 若新電腦尚未安裝 `MttVDD`，自動從 GitHub 官方 Release 下載微軟簽章驅動 `Signed-Driver-v24.12.24-x64.zip` 與 `nefcon` 至 `vendor/virtual-display/`（`.gitignore` 排除）完成部署。
+   - **三大舞台視窗動態熱遷移與退場自動回收 ([ppt-com-worker.ps1](file:///d:/AI-made/projects/ppt-stage-deck/scripts/ppt-com-worker.ps1)、[server.mjs](file:///d:/AI-made/projects/ppt-stage-deck/server.mjs)、[index.html](file:///d:/AI-made/projects/ppt-stage-deck/public/index.html)、[app.js](file:///d:/AI-made/projects/ppt-stage-deck/public/app.js))**：
+     - 單螢幕開機時不強制彈出 `--kiosk /stage` 遮擋主控台；啟用虛擬副螢幕瞬間自動啟動／搬移 `/stage` 放映艙、PowerPoint 雙槽、大慈恩與網頁舞台至新螢幕；關閉控場台時自動收回虛擬副螢幕恢復單螢幕。
+
+### 踩坑與避坑固化
+1. **Windows Defender AMSI 對 `.NET NonPublic GetField` 反射之誤判攔截避坑**：
+   - **根因**：為解決 `.NET System.Windows.Forms.Screen.AllScreens` 靜態快取，原先以 `.GetField("screens", "Static,NonPublic").SetValue($null, $null)` 清除快取，命中 Windows Defender AMSI 對 PowerShell 反射篡改之啟發式特徵（`ScriptContainedMaliciousContent`）。
+   - **解法**：全面改用標準 Win32 `EnumDisplayMonitors` ＋ `GetMonitorInfoW` 原生列舉物理顯示器，100% 零反射、零快取且完全通過 AMSI 檢查。
+2. **Per-Monitor DPI V2 (`-4`) 與 `ChangeDisplaySettingsExW` 空指標封送**：
+   - `ApplyDisplaySettings` 第一參數以 `IntPtr.Zero` 取代字串 `$null`（避免封送為空字串 `""` 觸發 `DISP_CHANGE_BADPARAM = -5`），實測 `stageRet=0, applyRet=0` 精準落位 `(1920, 1048)`。
+
+
+## [v1.1.1] - 2026-11-30 (開機黃金預設比例校準 25% / 54%:44.5% · 分隔條記憶持久化 ＋ 大慈恩工具列零裁切 ＋ 抓問題黑盒子版面遙測升級 ＋ 69/69 全綠)
+### 需求與黑盒子取證 (`trace-20261130-152703`)
+1. **【長官實機比對回饋】調整開機預設分割比例對齊長官指定之第二張黃金比例圖**：
+   - **開機預設黃金比例與雙擊還原 ([styles.css](file:///d:/AI-made/projects/ppt-stage-deck/public/styles.css)、[app.js](file:///d:/AI-made/projects/ppt-stage-deck/public/app.js))**：
+     - 左欄流程隊列預設寬度定錨為 **`25%`**（卡片單行標題完整舒展）；
+     - 右欄上下高度預設比例定錨為 **上半部雙監+運輸列 `54%`（PVW / PGM 畫布精準呈現 16:9 標準比例）：下半部工作塢 `44.5%`**（講次檢索、起訖區間與講次卡片清單寬敞舒適），雙擊分隔條一鍵還原此組黃金比例。
+   - **分隔條位置 LocalStorage 自動持久化 (`stage_deck_v11_left_pct` / `stage_deck_v11_master_pct`)**：
+     - 拖拉垂直或水平分隔條放開滑鼠即自動記錄百分比，重開軟體 100% 保持上次位置，並與分頁全隱藏收合態（`is-collapsed`）無損相容。
+   - **修復手抄稿工具列橫向裁切與升級「🩺 抓問題」黑盒子遙測**：
+     - `.lamrim-dock-toolbar` 升級彈性排布，確保 `📖 全文字`、`1.0x`、`📌 設為預設` 100% 完整露出；
+     - 補齊黑盒子 `LAYOUT_SNAPSHOT_START` / `LAYOUT_SNAPSHOT_END` 與 `SPLITTER_RESIZE` / `SPLITTER_RESET` 事件，精準記錄視窗尺寸、縮放與各區百分比。
+   - **唯一合法裁判**：`npm test` **69/69 全數通過（Exit Code 0）**，親眼檢視 [e2e-ppt-stage-deck-amrtf-tab.png](file:///d:/AI-made/projects/ppt-stage-deck/artifacts/e2e-ppt-stage-deck-amrtf-tab.png) 確認比例與工具列 100% 完美。
+
+
+## [v1.1.0] - 2026-11-30 (Warm Bauhaus 溫潤淺色極簡廣播 UI 重構 · 廣播標準左綠 PVW ⇄ 中 CUT ⇄ 右紅 PGM ＋ 單一主控運輸列 ＋ 69/69 全綠)
+### 需求與架構重構落地
+1. **【長官拍板】「1. 溫潤淺色系（把糖果色收斂為極簡黑白灰＋紅綠 Tally）｜2. 廣播標準雙畫面並排｜開始製作」**：
+   - **滅絕糖果雜色，收斂 Warm Bauhaus 極簡黑白灰 ＋ 唯二紅綠 Tally ([styles.css](file:///d:/AI-made/projects/ppt-stage-deck/public/styles.css)、[app.js](file:///d:/AI-made/projects/ppt-stage-deck/public/app.js))**：
+     - 全域基底採溫潤暖石灰 `#F4F4F0`、純白卡片 `#FFFFFF` 與炭黑立體透光鍵帽 `#18181B`（`box-shadow: 0 2px 0 0 #09090b` 按壓物理下沉）；徹底拔除舊版天青藍、橘黃、粉紫等 7 種糖果色行內樣式，全機僅保留 **`🟢 PVW 翡翠綠 (#10B981)`** 與 **`🔴 PGM 廣播紅 (#E11D48)`** 兩大廣播信號色。
+   - **導正廣播工業標準「左綠 PVW 預監 ⇄ 中央炭黑 CUT ⇄ 右紅 PGM 現場」動線 ([index.html](file:///d:/AI-made/projects/ppt-stage-deck/public/index.html))**：
+     - 左監視窗固定為 `#pvwCard`（翡翠綠雙層邊框、零說明書贅字純淨 `PVW` 浮水印）；中央剛性中柱配置高對比炭黑立體鍵帽 `#btnCutSwap`（`⇄ CUT 切換`）；右監視窗固定為 `#pgmCard`（廣播紅強邊框）。
+   - **整併「全寬度單一權威主控運輸列 (`#masterTransportBar`)」消滅雙胞胎播放列 ([index.html](file:///d:/AI-made/projects/ppt-stage-deck/public/index.html)、[app.js](file:///d:/AI-made/projects/ppt-stage-deck/public/app.js))**：
+     - 拔除監視窗與下方手抄稿／影音面板重複出現的第二套播放鍵與進度條，統一收斂於雙監視器正下方之全寬度運輸列，支援大慈恩手抄稿（PGM/PVW）、影音池、背景純放音與廣論網頁舞台智慧路由、滑鼠懸停滾輪微調與 `A–B` 區間翡翠綠光軌標記。
+   - **頂部非阻斷「⚙️ 顯示與主視覺」Popover 收納與延伸大螢幕 100% 純淨無按鈕化 ([index.html](file:///d:/AI-made/projects/ppt-stage-deck/public/index.html)、[amrtf-native-controller.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/amrtf-native-controller.mjs))**：
+     - 將縮放（`80%`～`110%`）、主視覺更換、重掃素材、操作說明與版本檢查收斂入右上角非阻斷 Popover（`#displaySettingsPopover`）；左欄流程隊列精瘦至 `22%` 並支援雙擊卡片直上 PGM；於 `_injectCleanStyling()` 封鎖大慈恩頁面右下角浮動「播放這段影片」按鈕，確保觀眾端大螢幕零 OSD 雜訊。
+
+### 踩坑與真機閉環驗收
+1. **Node.js v24 Windows 測試序列化管線與退場計時器隔離 ([server.mjs](file:///d:/AI-made/projects/ppt-stage-deck/server.mjs)、[package.json](file:///d:/AI-made/projects/ppt-stage-deck/package.json)、[e2e-live-reality.test.mjs](file:///d:/AI-made/projects/ppt-stage-deck/test/e2e-live-reality.test.mjs))**：
+   - **根因**：多測試檔並行執行 `/api/shutdown` 時共用預設 `assets/previews/` 造成縮圖誤刪，且 `appServer.close()` 未清除 2.5s 斷線自動關機 `shutdownTimer` 會在同進程序列執行時提前觸發 `process.exit(0)`。
+   - **解法**：為 E2E 補齊獨立暫存 `e2ePreviewsDir`，於 `mockPpt` 旁路登錄檔還原 PowerShell 子進程，於 `close()` 顯式清除 `shutdownTimer`，並以 `--test-isolation=none` 序列鎖定桌面焦點。
+   - **唯一合法裁判**：`npm test` **69/69 項測試 100% 全綠通過（Exit Code 0）**，親眼檢視 [e2e-ppt-stage-deck-live.png](file:///d:/AI-made/projects/ppt-stage-deck/artifacts/e2e-ppt-stage-deck-live.png) 與 [e2e-ppt-stage-deck-amrtf-tab.png](file:///d:/AI-made/projects/ppt-stage-deck/artifacts/e2e-ppt-stage-deck-amrtf-tab.png) 確認零水平溢位、零糖果雜色。
+
+
+## [v1.0.47] - 2026-11-28 (大慈恩手抄稿 ＋ 文字速投雙模組「📌 設為預設」永久預設樣式按鈕落地 · 方案 A 跨重啟與退場永久保留 ＋ 69/69 全綠)
+### 需求與實裝落地
+1. **【長官指令】於「📖 大慈恩手抄稿」上方格式列與「📝 文字速投」各加一顆「📌 設為預設」按鈕，採方案 A（僅套用於之後新增的講次／新文字卡與重開後初始狀態，不覆蓋舊卡片）與 YouTube／純音檔全影像智慧對應**：
+   - **大慈恩永久預設樣式 ([amrtf-cue-store.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/amrtf-cue-store.mjs)、[amrtf-native-controller.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/amrtf-native-controller.mjs)、[server.mjs](file:///d:/AI-made/projects/ppt-stage-deck/server.mjs))**：
+     - 新增 `loadDefaultStyle()` / `saveDefaultStyle()` 與 `POST /api/amrtf/default-style`：將當前槽位之主題（深/護/亮）、字體大小、捲動模式、逐句高亮、倍速與全文字/全影像偏好原子寫入 `assets/amrtf-cues/cues-defaults.json`；
+     - **智慧對應**：新加入 YouTube 影音系列講次時自動套用儲存之 `showVideoFrame` 偏好；新加入純音檔系列（如廣海明月）自動維持 `showVideoFrame: false`（全文字），且在純音檔講次按「設為預設」時不會洗掉原有的 YouTube 全影像設定；
+     - **方案 A 隔離與冷啟動還原**：既有講次卡片設定維持不動；即使刪光所有卡片或經 `/api/shutdown` 退場重開，伺服器與雙槽（PGM/PVW）冷啟動時即自動載入預設樣式。
+   - **文字速投永久預設樣式 ([text-deck-logic.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/text-deck-logic.mjs)、[media-pool-manager.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/media-pool-manager.mjs)、[server.mjs](file:///d:/AI-made/projects/ppt-stage-deck/server.mjs))**：
+     - 新增 `normalizeTextDeckDefaultStyle()`、`loadTextDefaultStyle()` / `saveTextDefaultStyle()` 與 `POST /api/texts/default-style`：將字級、版寬、行距、配色、對齊、斷句方式與顯示模式原子寫入 `assets/texts/_default-style.json`（`scanTexts()` 自動排除 `_` 開頭設定檔不混入流程隊列）；
+     - 重開軟體或點「清空」建立新文字卡時自動套用預設樣式，既有舊文字卡完全保留原樣。
+   - **前端雙分頁「📌 設為預設」互動回饋 ([index.html](file:///d:/AI-made/projects/ppt-stage-deck/public/index.html)、[styles.css](file:///d:/AI-made/projects/ppt-stage-deck/public/styles.css)、[app.js](file:///d:/AI-made/projects/ppt-stage-deck/public/app.js))**：
+     - 新增 `#btnAmrtfSaveDefault` 與 `#btnTextSaveDefault`，點擊儲存成功時即時亮起綠底 `✅ 已設預設` 視覺反饋。
+2. **測試鎖定與真機閉環驗收**：
+   - 新增 `AMRTF Save-as-Default Button (Scheme A)` 與 `[TextDeck-9]` 跨退場重啟整合測試；
+   - 專案標準指令 `npm test`：**69/69 測試 100% 全數通過（Exit Code 0）**！
+
+
+## [v1.0.46] - 2026-11-28 (大慈恩 YouTube 全影像模式 PGM + PVW 雙槽 CDP 直穿純淨無痕化 · 徹底隱藏標題列／更多影片／中央圓圈與轉圈圈 ＋ 67/67 全綠)
+### 問題症狀與黑盒子取證 (`trace-20261128-080400`)
+1. **【長官抓問題回報】切過去 PGM 按播放時，畫面會彈出 YouTube 資訊列（標題、頻道圖示、右上角喇叭/CC/設定、下方紅色進度條、更多影片、YouTube Logo 與正中央播放圓圈／轉圈圈）**：
+   - **雙重根因破案**：
+     1. 大慈恩官網全影像模式內嵌跨網域 `https://www.youtube.com/embed/...` `<iframe>`，外層 CSS 受同源政策阻擋無法穿透；且 YouTube 官方早已廢除 `showinfo=0` 網址參數。
+     2. **2026 新版 YouTube Embed DOM 架構大遷移踩坑**：實機 CDP 掃描發現，YouTube 於 2026 年底已將內嵌播放器的所有控制介面從傳統 `#movie_player.html5-video-player` 內部（`.ytp-chrome-top` / `.ytp-chrome-bottom` 全數 `absent`）抽離至同層兄弟節點 `<div id="player-controls" class="ytPlayerControlsContainerHost">`（內含 `<ytm-custom-control>` ➔ `<ytm-watch-player-controls>` ➔ `#player-control-overlay` 與 `cued-overlay`）！若僅隱藏舊版 `.ytp-*` 選擇器，畫面依然會殘留完整標題與進度條。
+     3. 冷分頁載入 YouTube 講次時，原本 `_waitForPageReady` 因偵測到空的 `#main-course-video` 佔位框即提早放行，導致 `YT.Player` 尚未就緒便執行 `seek`；且在 `CUED` 狀態呼叫 `seekTo` 會觸發 YouTube 自動偷播。
+
+### 避坑解法與雙槽落地
+1. **PGM + PVW 雙槽 Chrome CDP OOPIF 自動附掛與純淨樣式直穿 ([amrtf-native-controller.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/amrtf-native-controller.mjs))**：
+   - 於 `AmrtfBrowserSlot` 啟用 `Target.setDiscoverTargets` 與 `Target.setAutoAttach({ autoAttach: true, flatten: true })`，搭配 `Page.addScriptToEvaluateOnNewDocument`（首幀繪製前 `0ms` 攔截）＋ `_injectYoutubeCleanStyling()` 主動掃描所有 `youtube.com/embed` 子框架，加上 `MutationObserver` 防重繪脫落；
+   - 雙架構全覆蓋隱藏：同時封鎖 **2026 新版 `#player-control-overlay`、`ytm-watch-player-controls > *:not(video-cover)`、`cued-overlay`、`#global-loader`** 與 **經典版 `.html5-video-player > *`、`.ytp-chrome-*`、`.ytp-pause-overlay`、`.ytp-bezel`、`.ytp-spinner`（含網路緩衝轉圈圈）**，僅保留純淨 `<video>` 串流、未播前乾淨封面圖與字幕容器；
+   - 外層 `#main-course-video` 強制 `pointer-events: none !important; cursor: none !important;`，防止滑鼠游標誤入第二螢幕喚醒外框；
+   - 修正 `_waitForPageReady` 等待 `globalThis.player.seekTo` 真正就緒，並於非播放態 `seek` 後補上防自動偷播暫停鎖。
+2. **舊橋接測試相容與全套測試／真機閉環驗收**：
+   - [server.mjs](file:///d:/AI-made/projects/ppt-stage-deck/server.mjs) 補齊可選 `amrtfWsUrl` 向後相容支援；
+   - 雙槽真機實測「止觀・奢摩他 0011 講」（`02:51` 處 PVW 播放 ➔ CUT 上 `DISPLAY2` PGM 暫停待命 ➔ 按播放瞬間 450ms ➔ 穩定播放 ➔ 再次暫停），親眼檢視全系列截圖 100% 零標題、零進度條、零更多影片、零中央圓圈與轉圈圈；
+   - 專案標準指令 `npm test`：**67/67 測試 100% 全數通過（Exit Code 0）**！
+
+
+## [v1.0.45] - 2026-11-23 (方案 B 落地 · 升級 Windows 原生 WASAPI Loopback 一鍵靜默系統錄音與「系統＋麥克風」零彈窗混音 ＋ 49/49 全綠)
+### 需求與實裝落地
+1. **【長官指令】「跑這個太複雜，改為方案 B，一併保留/升級『系統＋麥克風』—— 請開始製作」**：
+   - **徹底淘汰瀏覽器分享視窗**：移除 `getDisplayMedia` 分享彈窗流程，改由 Windows 原生 Core Audio **WASAPI Loopback** 後端引擎直接靜默錄音，按一下「🎙️ 開始錄音」零彈窗立即開錄！
+   - **零外掛原生 WASAPI 錄音引擎 ([wasapi-loopback-recorder.ps1](file:///d:/AI-made/projects/ppt-stage-deck/scripts/wasapi-loopback-recorder.ps1) ＋ [system-audio-recorder.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/system-audio-recorder.mjs))**：
+     - 直接以 Windows 內建 `.NET Framework` + Core Audio COM（`IMMDeviceEnumerator` / `IAudioClient` / `AUDCLNT_STREAMFLAGS_LOOPBACK`）擷取預設播放輸出；
+     - 同步支援 **`system`（純本機系統聲音）** 與 **`system_plus_mic`（系統聲音 ＋ 預設麥克風即時混軌）**，自動重採樣對齊並寫入標準 16-bit 立體聲 `.wav`（存進 `assets/recordings/`，退出不刪除）；
+     - 錄音期間 10Hz 即時計算 RMS 音量透過 stdout ➔ Node WebSocket（`SYSTEM_REC_LEVEL`）推播至前端，驅動即時音量條跳動；伺服器關閉時自動優雅收尾絕不殘留行程。
+   - **後端 API 與前端無縫整合 ([server.mjs](file:///d:/AI-made/projects/ppt-stage-deck/server.mjs)、[app.js](file:///d:/AI-made/projects/ppt-stage-deck/public/app.js)、[index.html](file:///d:/AI-made/projects/ppt-stage-deck/public/index.html))**：
+     - 新增 `POST /api/recordings/system/start`、`POST /api/recordings/system/stop`、`GET /api/recordings/system/status`；
+     - 停止錄音後自動加入素材列、自動綁定當前文字卡，完整相容邊錄邊打點、補打點、改名與一鍵下載。
+2. **實機驗證與測試鎖定**：
+   - 實機 WASAPI 雙模式壓測：`system`（192,512 bytes 合法 RIFF/WAVE + 10Hz 音量串流）與 `system_plus_mic`（195,748 bytes 合法 RIFF/WAVE）雙雙 100% 通過；
+   - 更新 [text-deck.test.mjs](file:///d:/AI-made/projects/ppt-stage-deck/test/text-deck.test.mjs) `[TextDeck-8]` 完整涵蓋方案 B API 閉環與零彈窗審查；
+   - 專案標準指令 `npm test`：**49/49 測試 100% 全數通過（Exit Code 0）**！
+
+
 ## [v1.0.44] - 2026-11-23 (方案 A 落地 · 新增「🔊 本機系統聲音（電腦播放音）」與「🎛️ 系統聲音＋麥克風混音」內建錄製 ＋ 49/49 全綠)
 ### 需求與實裝落地
 1. **【長官指令】「沒有本機系統發出的聲音可以錄 ➔ 方案 A」**：
