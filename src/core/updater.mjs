@@ -85,7 +85,37 @@ export class Updater {
       });
 
       if (!res.ok) {
-        // 若為 404 (尚無正式 release) 或受限
+        // 若為 404 (尚無正式 release)，自動降級查詢 GitHub master 分支的 package.json
+        if (res.status === 404) {
+          const rawUrl = `https://raw.githubusercontent.com/${this.repo}/master/package.json`;
+          const rawRes = await fetchFn(rawUrl, {
+            headers: { 'User-Agent': 'ppt-stage-deck-updater' },
+            signal: AbortSignal.timeout ? AbortSignal.timeout(8000) : undefined
+          });
+          if (rawRes.ok) {
+            const pkg = await rawRes.json();
+            const latestVersion = String(pkg?.version || currentVersion).replace(/^v/i, '');
+            const hasUpdate = compareSemver(latestVersion, currentVersion) > 0;
+            const result = {
+              ok: true,
+              source: 'package.json',
+              currentVersion,
+              latestVersion,
+              latestTag: `v${latestVersion}`,
+              hasUpdate,
+              releaseNotes: pkg?.description ? `${pkg.description}\n（來源：GitHub master 最新版）` : '來自 GitHub master 分支的最新版本。',
+              releaseName: `v${latestVersion}`,
+              publishedAt: '',
+              releaseUrl: `https://github.com/${this.repo}`,
+              zipUrl: `https://github.com/${this.repo}/archive/refs/heads/master.zip`
+            };
+            this.cachedUpdate = result;
+            this.lastCheckTime = now;
+            return result;
+          }
+        }
+
+        // 若仍無法取得有效版本資訊則降級回傳失敗狀態
         return {
           ok: false,
           currentVersion,
@@ -154,47 +184,111 @@ export class Updater {
   }
 
   /**
-   * 透過本機 Git 進行快速拉取更新
+   * 判斷 Zip 熱覆蓋時是否應複製該檔案（嚴格排除素材、環境、日誌與使用者設定）
+   * @param {string} relPath
+   * @returns {boolean}
    */
-  async _updateViaGit(check) {
+  static shouldCopyInZip(relPath) {
+    const norm = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!norm) return false;
+    const excludedPrefixes = [
+      'assets/',
+      'runtime/',
+      'dist/',
+      'node_modules/',
+      'logs/',
+      'scratch/',
+      'artifacts/',
+      '.tmp_',
+      '.git/'
+    ];
+    for (const prefix of excludedPrefixes) {
+      const bare = prefix.endsWith('/') ? prefix.slice(0, -1) : prefix;
+      if (norm === bare || norm.startsWith(prefix)) return false;
+    }
+    if (norm === '.env' || norm === 'start-ppt-deck.bat') return false;
+    return true;
+  }
+
+  shouldCopyInZip(relPath) {
+    return Updater.shouldCopyInZip(relPath);
+  }
+
+  /**
+   * 執行非同步指令輔助函式
+   */
+  _runShell(cmd) {
     return new Promise((resolve) => {
-      // 依序執行 git fetch origin 與 git pull --ff-only
-      const cmd = `git fetch origin && git pull --ff-only origin master`;
       const child = spawn('cmd.exe', ['/d', '/s', '/c', cmd], {
         cwd: this.projectRoot,
         windowsHide: true
       });
-
       let stdout = '';
       let stderr = '';
       child.stdout.on('data', (d) => { stdout += d; });
       child.stderr.on('data', (d) => { stderr += d; });
-
-      child.on('close', (code) => {
-        if (code === 0) {
-          this.cachedUpdate = null;
-          resolve({
-            ok: true,
-            method: 'git',
-            currentVersion: check.currentVersion,
-            latestVersion: check.latestVersion,
-            message: `Git 更新成功！已更新至最新版本 v${check.latestVersion}。`,
-            details: stdout.trim()
-          });
-        } else {
-          resolve({
-            ok: false,
-            method: 'git',
-            error: `Git 更新失敗 (Exit Code: ${code}): ${stderr || stdout}`
-          });
-        }
-      });
+      child.on('close', (code) => resolve({ code, stdout: stdout.trim(), stderr: stderr.trim() }));
+      child.on('error', (err) => resolve({ code: -1, stdout: stdout.trim(), stderr: err.message }));
     });
   }
 
   /**
+   * 透過本機 Git 進行快速拉取更新
+   */
+  async _updateViaGit(check) {
+    const pkgPath = path.join(this.projectRoot, 'package.json');
+    let prevPkgRaw = '';
+    try {
+      if (fs.existsSync(pkgPath)) prevPkgRaw = fs.readFileSync(pkgPath, 'utf8');
+    } catch {}
+
+    // 偵測目前分支，預設使用 master
+    const branchRes = await this._runShell('git rev-parse --abbrev-ref HEAD');
+    const detected = branchRes.code === 0 ? branchRes.stdout.trim() : '';
+    const branch = detected && detected !== 'HEAD' ? detected : 'master';
+
+    // 依序執行 git fetch origin 與 git pull --ff-only
+    const pullRes = await this._runShell(`git fetch origin && git pull --ff-only origin ${branch}`);
+    if (pullRes.code !== 0) {
+      return {
+        ok: false,
+        method: 'git',
+        error: `Git 更新失敗 (Exit Code: ${pullRes.code}): ${pullRes.stderr || pullRes.stdout}`
+      };
+    }
+
+    // 若 package.json 有變動，自動補齊正式環境依賴
+    let nextPkgRaw = '';
+    try {
+      if (fs.existsSync(pkgPath)) nextPkgRaw = fs.readFileSync(pkgPath, 'utf8');
+    } catch {}
+    if (nextPkgRaw && nextPkgRaw !== prevPkgRaw) {
+      const npmRes = await this._runShell('npm install --omit=dev --no-audit --no-fund');
+      if (npmRes.code !== 0) {
+        return {
+          ok: false,
+          method: 'git',
+          error: `程式碼已拉取，但相依套件安裝失敗 (Exit Code: ${npmRes.code}): ${npmRes.stderr || npmRes.stdout}`
+        };
+      }
+    }
+
+    this.cachedUpdate = null;
+    return {
+      ok: true,
+      method: 'git',
+      updated: true,
+      needsRestart: true,
+      currentVersion: check.currentVersion,
+      latestVersion: check.latestVersion,
+      message: `Git 更新成功！已更新至最新版本 v${check.latestVersion}。`,
+      details: pullRes.stdout
+    };
+  }
+
+  /**
    * 免安裝隨身版：下載 Release ZIP 並熱覆蓋非素材核心檔案
-   * 🛡️ 鐵律保護：排除 assets/、runtime/、dist/、.env 等敏感或素材檔案
+   * 🛡️ 鐵律保護：排除 assets/、runtime/、dist/、node_modules/、logs/、scratch/、artifacts/、.env 等敏感或素材檔案
    */
   async _updateViaZip(check, fetchFn) {
     try {
@@ -229,23 +323,11 @@ export class Updater {
       const innerFolder = extractedEntries.find((e) => e.isDirectory())?.name;
       const sourceRoot = innerFolder ? path.join(tempDir, innerFolder) : tempDir;
 
-      // 複製白名單/排除黑名單清單
-      const shouldCopy = (relPath) => {
-        const norm = relPath.replace(/\\/g, '/');
-        // 🛡️ 嚴格排除資產、隨身環境與機密設定
-        if (norm.startsWith('assets/') || norm === 'assets') return false;
-        if (norm.startsWith('runtime/') || norm === 'runtime') return false;
-        if (norm.startsWith('dist/') || norm === 'dist') return false;
-        if (norm.startsWith('.tmp_') || norm.startsWith('.git/')) return false;
-        if (norm === '.env' || norm === 'start-ppt-deck.bat') return false; // 保護使用者自訂啟動檔
-        return true;
-      };
-
       const copyRecursive = (src, dest, rel = '') => {
         const entries = fs.readdirSync(src, { withFileTypes: true });
         for (const entry of entries) {
           const entryRel = rel ? `${rel}/${entry.name}` : entry.name;
-          if (!shouldCopy(entryRel)) continue;
+          if (!this.shouldCopyInZip(entryRel)) continue;
 
           const srcPath = path.join(src, entry.name);
           const destPath = path.join(dest, entry.name);
@@ -271,6 +353,8 @@ export class Updater {
       return {
         ok: true,
         method: 'zip',
+        updated: true,
+        needsRestart: true,
         currentVersion: check.currentVersion,
         latestVersion: check.latestVersion,
         message: `隨身版熱覆蓋更新成功！已更新至 v${check.latestVersion}。`

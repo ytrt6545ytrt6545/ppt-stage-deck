@@ -16,11 +16,11 @@ import {
   sanitizeVisibleTabs
 } from '../src/core/dock-tabs-logic.mjs';
 
-test('首次啟動（無持久化資料）預設只顯示前 2 個分頁，其餘隱藏', () => {
+test('首次啟動（無持久化資料）預設顯示素材池、影音播控與 PPT 分頁，其餘隱藏', () => {
   const state = createDockTabState(null);
-  assert.deepEqual(state.visibleTabs, ['player', 'ppt']);
-  assert.deepEqual(state.hiddenTabs, ['notice', 'amrtf', 'text']);
-  assert.equal(state.activeTab, 'player');
+  assert.deepEqual(state.visibleTabs, ['library', 'player', 'ppt']);
+  assert.deepEqual(state.hiddenTabs, ['notice', 'amrtf', 'text', 'lamrim', 'overlay']);
+  assert.equal(state.activeTab, 'library');
   assert.equal(state.isCollapsed, false);
 });
 
@@ -77,16 +77,16 @@ test('程式化呼叫 selectDockTab 指向已隱藏分頁時，自動按需展�
   assert.equal(state.isCollapsed, false);
 });
 
-test('一鍵全部顯示與恢復預設前 2 個分頁皆正確收斂', () => {
+test('一鍵全部顯示與恢復預設分頁皆正確收斂', () => {
   const collapsed = createDockTabState([]);
   const allShown = showAllDockTabs(collapsed);
   assert.deepEqual(allShown.visibleTabs, [...ALL_DOCK_TAB_IDS]);
   assert.deepEqual(allShown.hiddenTabs, []);
-  assert.equal(allShown.activeTab, 'player');
+  assert.equal(allShown.activeTab, 'library');
   assert.equal(allShown.isCollapsed, false);
 
   const restored = restoreDefaultDockTabs();
   assert.deepEqual(restored.visibleTabs, [...DEFAULT_VISIBLE_DOCK_TABS]);
-  assert.deepEqual(restored.hiddenTabs, ['notice', 'amrtf', 'text']);
-  assert.equal(restored.activeTab, 'player');
+  assert.deepEqual(restored.hiddenTabs, ['notice', 'amrtf', 'text', 'lamrim', 'overlay']);
+  assert.equal(restored.activeTab, 'library');
 });

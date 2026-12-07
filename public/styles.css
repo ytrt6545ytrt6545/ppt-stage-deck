@@ -393,6 +393,40 @@ html, body {
   background: #d1fae5;
 }
 
+.btn-stage-pip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 800;
+  white-space: nowrap;
+  transition: none;
+}
+
+.btn-stage-pip.is-active {
+  background-color: var(--primary);
+  border-color: var(--primary);
+  color: #ffffff;
+  box-shadow: 0 2px 0 0 #09090b;
+}
+
+.btn-stage-pip.is-active:hover:not(:disabled) {
+  background-color: var(--primary-hover);
+}
+
+@media (max-width: 1380px) {
+  .app-subtitle-pill {
+    display: none;
+  }
+  .top-header {
+    padding: calc(4px * var(--ui-scale, 1)) calc(8px * var(--ui-scale, 1));
+    gap: calc(5px * var(--ui-scale, 1));
+  }
+  .header-left,
+  .header-actions {
+    gap: calc(5px * var(--ui-scale, 1));
+  }
+}
+
 #screenBadge,
 #outputModeBadge {
   display: none !important;
@@ -2371,6 +2405,32 @@ body[data-view="dock"] #rightMediaWorkspace {
   background-color: var(--tally-pvw);
   color: #ffffff;
   border-color: var(--tally-pvw-dark);
+}
+
+.btn-top-update-alert {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 11px;
+  font-size: 12px;
+  font-weight: 800;
+  border-radius: 999px;
+  border: 1px solid var(--tally-pvw-dark);
+  background-color: var(--tally-pvw);
+  color: #ffffff;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  animation: updatePulse 2.2s ease-in-out infinite;
+}
+
+.btn-top-update-alert:hover {
+  background-color: var(--tally-pvw-dark);
+}
+
+@keyframes updatePulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.42); }
+  50% { box-shadow: 0 0 0 6px rgba(16, 185, 129, 0); }
 }
 
 .modal-backdrop {

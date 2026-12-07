@@ -150,11 +150,45 @@
       display: none;
       z-index: 50;
     }
+    #stageDocStage {
+      position: fixed;
+      inset: 0;
+      width: 100vw;
+      height: 100vh;
+      background-color: #000000;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      z-index: 12;
+    }
+    .doc-stage-canvas {
+      position: relative;
+      flex-shrink: 0;
+      background: #000000;
+      overflow: hidden;
+      transform-origin: center center;
+    }
+    .doc-page-img {
+      position: absolute;
+      display: block;
+      background: #ffffff;
+      object-fit: fill;
+      user-select: none;
+      pointer-events: none;
+    }
+    .doc-vector-canvas {
+      position: absolute;
+      display: block;
+      pointer-events: none;
+      transition: opacity 0.12s ease;
+    }
   </style>
 </head>
 <body>
   <img id="stageKeyVisualImg" src="" alt="主視覺底圖" />
   <img id="stageSlideImg" src="" alt="簡報放映" />
+  <div id="stageDocStage" style="display:none;"></div>
   <img id="stageImage" src="" alt="圖片展示" />
   <video id="stageVideo" playsinline></video>
   <audio id="stageAudio"></audio>
@@ -170,9 +204,12 @@
       paginateTextDeck,
       findSentenceIndexByTime
     } from '/core/text-deck-logic.mjs';
+    import { isDocType } from '/core/doc-deck-logic.mjs';
+    import { renderDocStageInto, clearDocStage } from '/doc-renderer.js';
 
     const kvImg = document.getElementById('stageKeyVisualImg');
     const slideImg = document.getElementById('stageSlideImg');
+    const stageDocEl = document.getElementById('stageDocStage');
     const stageImage = document.getElementById('stageImage');
     const videoEl = document.getElementById('stageVideo');
     const audioEl = document.getElementById('stageAudio');
@@ -185,13 +222,28 @@
     let currentTextAudioUrl = null;
     let lastAutoSentenceSynced = -1;
     let latestStageState = null;
+    const stageQueryParams = new URLSearchParams(window.location.search);
+    const isStandaloneStage = stageQueryParams.get('standalone') === '1';
+    const isPipParam = stageQueryParams.get('pip') === '1';
+    if (isStandaloneStage) {
+      document.title = 'Stage Display [Standalone] · 第二螢幕零雜訊放映艙';
+    }
+
+    function syncStageCursorMode() {
+      const isSmallPipWindow = isPipParam || (window.innerWidth > 0 && window.screen?.width > 0 && window.innerWidth < window.screen.width * 0.8);
+      document.body.style.cursor = isSmallPipWindow ? 'default' : 'none';
+    }
+    syncStageCursorMode();
 
     function fitStageTextCanvas() {
       if (!textCanvasEl) return;
       const scale = Math.min(window.innerWidth / CANVAS_BASE_WIDTH, window.innerHeight / CANVAS_BASE_HEIGHT);
       textCanvasEl.style.transform = `scale(${scale})`;
     }
-    window.addEventListener('resize', fitStageTextCanvas);
+    window.addEventListener('resize', () => {
+      syncStageCursorMode();
+      fitStageTextCanvas();
+    });
     fitStageTextCanvas();
 
     function renderStageTextDeck(textDeck) {
@@ -323,7 +375,7 @@
         kvImg.style.display = 'none';
       }
 
-      // 3. 投影片畫面 (疊在主視覺上方；若在 KV/image/video 模式或無 PPT 時隱藏)
+      // 3. 投影片畫面 (疊在主視覺上方；若在 KV/image/video/doc 模式或無 PPT 時隱藏)
       const hasPpt = !!(state.pgm && state.pgm.deckId && state.pgm.previewUrl);
       if (hasPpt && state.outputMode === 'ppt') {
         if (slideImg.src !== window.location.origin + state.pgm.previewUrl && slideImg.getAttribute('src') !== state.pgm.previewUrl) {
@@ -332,6 +384,13 @@
         slideImg.style.display = 'block';
       } else {
         slideImg.style.display = 'none';
+      }
+
+      // 3.5 PDF / Word 文件翻頁畫面 (outputMode === 'doc'，含整頁/滿寬上下半頁與放大向量層)
+      if (state.outputMode === 'doc' && state.pgm && state.pgm.deckId && isDocType(state.pgm.type)) {
+        renderDocStageInto(stageDocEl, state.pgm);
+      } else {
+        clearDocStage(stageDocEl);
       }
 
       // 4. 靜態圖片展示 (outputMode === 'image')
@@ -470,7 +529,8 @@
 
     function connectWs() {
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(`${proto}//${window.location.host}/?client=stage`);
+      const qs = isStandaloneStage ? 'client=stage&standalone=1' : 'client=stage';
+      const ws = new WebSocket(`${proto}//${window.location.host}/?${qs}`);
       ws.addEventListener('message', (ev) => {
         try {
           const msg = JSON.parse(ev.data);
@@ -522,6 +582,15 @@
     window.addEventListener('keydown', (e) => {
       if (e.ctrlKey || e.altKey || e.metaKey) return;
       const key = e.key;
+      if (key === 'Escape') {
+        e.preventDefault();
+        fetch('/api/stage-pip/toggle', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ visible: false })
+        }).catch(() => {});
+        return;
+      }
       const isAmrtfPgm = latestStageState && latestStageState.outputMode === 'amrtf';
 
       // 大慈恩手抄稿 PGM 鍵盤路由：空白鍵 ➔ 播放/暫停、左/右方向鍵 ➔ 快退/快進 ±5 秒

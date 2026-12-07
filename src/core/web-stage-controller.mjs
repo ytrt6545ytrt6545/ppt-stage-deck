@@ -120,11 +120,7 @@ export class WebStageController {
     if (!newBounds || typeof newBounds !== 'object') return;
     this.stageBounds = { ...this.stageBounds, ...newBounds };
     if (this.state.visible) {
-      if (newBounds.primary) {
-        await this.hide();
-      } else {
-        await this._applyWin32Bounds('topmost');
-      }
+      await this._setWindowVisibility(true);
     }
   }
 
@@ -348,14 +344,14 @@ export class WebStageController {
     if (this.mockMode || process.platform !== 'win32' || !this.chromeProc || !this.chromeProc.pid) {
       return Promise.resolve();
     }
-    const { x = 0, y = 0, width = 1920, height = 1080 } = this.stageBounds || {};
+    const { x = 0, y = 0, width = 1920, height = 1080, isPipStage = false } = this.stageBounds || {};
     const targetPid = Number(this.chromeProc.pid);
     const modeFlag = mode === 'topmost' ? 2 : mode ? 1 : 0;
-    // 先把視窗安全放進目標螢幕內（不強改視窗樣式，交由後續 CDP fullscreen 100% 完美貼齊四邊並消除網址列）
-    const safeX = Math.round(x + Math.min(80, width * 0.05));
-    const safeY = Math.round(y + Math.min(80, height * 0.05));
-    const safeW = Math.round(Math.min(1280, width * 0.8));
-    const safeH = Math.round(Math.min(720, height * 0.8));
+    const safeX = isPipStage ? Math.round(x) : Math.round(x + Math.min(80, width * 0.05));
+    const safeY = isPipStage ? Math.round(y) : Math.round(y + Math.min(80, height * 0.05));
+    const safeW = isPipStage ? Math.round(width) : Math.round(Math.min(1280, width * 0.8));
+    const safeH = isPipStage ? Math.round(height) : Math.round(Math.min(720, height * 0.8));
+    const pipExactFlag = isPipStage ? 1 : 0;
     const psScript = `
 Add-Type @"
 using System;
@@ -379,7 +375,7 @@ public class WebStageWin32 {
   public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
   public static readonly IntPtr HWND_NOTOPMOST = new IntPtr(-2);
   public static readonly IntPtr HWND_BOTTOM = new IntPtr(1);
-  public static void Apply(HashSet<uint> pids, int show, int x, int y, int w, int h) {
+  public static void Apply(HashSet<uint> pids, int show, int x, int y, int w, int h, int pipExact) {
     try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch {}
     EnumWindows(delegate(IntPtr hwnd, IntPtr l) {
       uint pid = 0;
@@ -393,7 +389,11 @@ public class WebStageWin32 {
         ShowWindow(hwnd, 9);
         SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW | SWP_NOACTIVATE);
       } else if (show == 2) {
-        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+        if (pipExact == 1) {
+          SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+        } else {
+          SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+        }
       } else {
         SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         ShowWindow(hwnd, 6);
@@ -411,7 +411,7 @@ try {
     $_.ParentProcessId -eq ${targetPid} -or ($_.CommandLine -and $_.CommandLine -like $profPattern)
   } | ForEach-Object { [void]$pids.Add([uint32]$_.ProcessId) }
 } catch {}
-[WebStageWin32]::Apply($pids, ${modeFlag}, ${safeX}, ${safeY}, ${safeW}, ${safeH})
+[WebStageWin32]::Apply($pids, ${modeFlag}, ${safeX}, ${safeY}, ${safeW}, ${safeH}, ${pipExactFlag})
 `;
     return new Promise((resolve) => {
       try {
@@ -439,34 +439,42 @@ try {
 
   async _setWindowVisibility(show) {
     if (this.mockMode) return;
-    if (show) {
-      // 步驟 1：先由 CDP 從 minimized 還原為 normal
+    const isPip = Boolean(this.stageBounds?.isPipStage);
+    const pipVis = this.stageBounds?.pipVisible !== false;
+    const shouldShow = Boolean(show) && (!isPip || pipVis);
+    if (shouldShow) {
+      const { x = 0, y = 0, width = 1920, height = 1080 } = this.stageBounds || {};
+      // 步驟 1：先由 CDP 從 minimized / fullscreen 還原為 normal
       try {
         const winInfo = await this._sendCdp('Browser.getWindowForTarget').catch(() => null);
         if (winInfo && winInfo.windowId !== undefined) {
           await this._sendCdp('Browser.setWindowBounds', {
             windowId: winInfo.windowId,
-            bounds: { windowState: 'normal' }
+            bounds: isPip
+              ? { left: Math.round(x), top: Math.round(y), width: Math.round(width), height: Math.round(height), windowState: 'normal' }
+              : { windowState: 'normal' }
           }).catch(() => {});
           await new Promise((r) => setTimeout(r, 80));
         }
       } catch {}
-      // 步驟 2：由 Win32 (Per-Monitor DPI V2) 還原並精準移入目標延伸螢幕內
+      // 步驟 2：由 Win32 (Per-Monitor DPI V2) 還原並精準移入目標螢幕或右下角 PiP 位置
       await this._applyWin32Bounds(true);
       await new Promise((r) => setTimeout(r, 80));
-      // 步驟 3：由 CDP 切換為原生 fullscreen，100% 貼齊目標螢幕四邊且隱藏網址列
-      try {
-        const winInfo = await this._sendCdp('Browser.getWindowForTarget').catch(() => null);
-        if (winInfo && winInfo.windowId !== undefined) {
-          await this._sendCdp('Browser.setWindowBounds', {
-            windowId: winInfo.windowId,
-            bounds: { windowState: 'fullscreen' }
-          }).catch(() => {});
-          await this._sendCdp('Page.bringToFront').catch(() => {});
-          await new Promise((r) => setTimeout(r, 80));
-        }
-      } catch {}
-      // 步驟 4：最後以 Win32 HWND_TOPMOST 鎖定在最上層，確保永遠不被底層黑屏 /stage 蓋住
+      // 步驟 3：僅於雙螢幕全螢幕模式下切為原生 fullscreen（單螢幕 PiP 嚴禁 fullscreen 蓋滿）
+      if (!isPip) {
+        try {
+          const winInfo = await this._sendCdp('Browser.getWindowForTarget').catch(() => null);
+          if (winInfo && winInfo.windowId !== undefined) {
+            await this._sendCdp('Browser.setWindowBounds', {
+              windowId: winInfo.windowId,
+              bounds: { windowState: 'fullscreen' }
+            }).catch(() => {});
+            await this._sendCdp('Page.bringToFront').catch(() => {});
+            await new Promise((r) => setTimeout(r, 80));
+          }
+        } catch {}
+      }
+      // 步驟 4：最後以 Win32 HWND_TOPMOST 鎖定在最上層
       await this._applyWin32Bounds('topmost');
     } else {
       // 只用 CDP minimized + Win32 SW_MINIMIZE (6)（絕不用 SW_HIDE 導致下次喚不醒），乾淨零殘留又 100% 秒速喚醒！

@@ -1525,7 +1525,7 @@ export class DeckStateMachine {
 
       case DECK_ACTIONS.SYNC_PPT_RUNTIME: {
         // 由底層 PowerPoint COM 引擎回報真實頁碼、動畫步數與即時 PrintWindow 畫面
-        const { slot = 'pgm', deckId, currentSlide, totalSlides, clickIndex, clickCount, livePreviewUrl, hwnd, topCenterHwnd, macroActive } = safePayload;
+        const { slot = 'pgm', deckId, currentSlide, totalSlides, clickIndex, clickCount, livePreviewUrl, hwnd, topCenterHwnd, rect, macroActive } = safePayload;
         const targetKey = slot === 'pvw' ? 'pvw' : 'pgm';
         const curSlot = this.state[targetKey];
         if (!curSlot || curSlot.type === 'empty' || !curSlot.deckId) {
@@ -1556,6 +1556,14 @@ export class DeckStateMachine {
           }
           if (hwnd !== undefined) updated.hwnd = hwnd;
           if (topCenterHwnd !== undefined) updated.topCenterHwnd = topCenterHwnd;
+          if (rect && typeof rect === 'object') {
+            updated.rect = {
+              x: toSafeInt(rect.x, 0),
+              y: toSafeInt(rect.y, 0),
+              width: toSafeInt(rect.width, 0),
+              height: toSafeInt(rect.height, 0)
+            };
+          }
           this.state[targetKey] = updated;
         }
         break;

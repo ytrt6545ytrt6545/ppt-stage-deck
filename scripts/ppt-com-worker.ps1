@@ -1,4 +1,4 @@
-# ============================================================================
+﻿# ============================================================================
 # PowerPoint COM Persistent Dual-Deck Worker (100% 7-Bit ASCII Safe)
 # Uses ShowType=1 (screenClass native fullscreen) + Per-Monitor DPI V2 (-4)
 # + Real-time PrintWindow Live Frame Preview + WindowFromPoint Z-Order Truth
@@ -12,22 +12,32 @@ using System.Runtime.InteropServices;
 
 public class PptWin32 {
     public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+    public delegate bool MonitorEnumProc(IntPtr hMonitor, IntPtr hdcMonitor, ref RECT lprcMonitor, IntPtr dwData);
     [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr value);
     [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr lprcClip, MonitorEnumProc lpfnEnum, IntPtr dwData);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern bool GetMonitorInfoW(IntPtr hMonitor, ref MONITORINFOEXW lpmi);
     [DllImport("user32.dll", CharSet=CharSet.Auto)] public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
     [DllImport("user32.dll", CharSet=CharSet.Auto)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+    [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr hWnd, out RECT lpRect);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hWnd, IntPtr hdcBlt, uint nFlags);
     [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT pt);
+    [DllImport("user32.dll")] public static extern IntPtr ChildWindowFromPointEx(IntPtr hwndParent, POINT pt, uint uFlags);
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+    [DllImport("user32.dll", EntryPoint="GetWindowLongPtrW")] public static extern IntPtr GetWindowLongPtr64(IntPtr hWnd, int nIndex);
+    [DllImport("user32.dll", EntryPoint="SetWindowLongPtrW")] public static extern IntPtr SetWindowLongPtr64(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+    [DllImport("user32.dll", EntryPoint="GetWindowLongW")] public static extern int GetWindowLong32(IntPtr hWnd, int nIndex);
+    [DllImport("user32.dll", EntryPoint="SetWindowLongW")] public static extern int SetWindowLong32(IntPtr hWnd, int nIndex, int dwNewLong);
     [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
     [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
 
@@ -61,6 +71,29 @@ public class PptWin32 {
         public int Y;
     }
 
+    [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+    public struct MONITORINFOEXW {
+        public int cbSize;
+        public RECT rcMonitor;
+        public RECT rcWork;
+        public uint dwFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst=32)]
+        public string szDevice;
+    }
+
+    public static MONITORINFOEXW[] GetLiveMonitors() {
+        var list = new System.Collections.Generic.List<MONITORINFOEXW>();
+        EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, delegate (IntPtr hMon, IntPtr hdc, ref RECT rc, IntPtr data) {
+            MONITORINFOEXW mi = new MONITORINFOEXW();
+            mi.cbSize = Marshal.SizeOf(typeof(MONITORINFOEXW));
+            if (GetMonitorInfoW(hMon, ref mi)) {
+                list.Add(mi);
+            }
+            return true;
+        }, IntPtr.Zero);
+        return list.ToArray();
+    }
+
     // Native (C#) slideshow window finder: avoids PowerShell scriptblock delegate callbacks
     public static IntPtr FindSlideShow(string baseName) {
         IntPtr exact = IntPtr.Zero;
@@ -88,6 +121,10 @@ public class PptWin32 {
             StringBuilder cb = new StringBuilder(64);
             GetClassName(h, cb, 64);
             if (cb.ToString() == "screenClass") {
+                RECT rc;
+                if (GetWindowRect(h, out rc) && rc.Left <= -10000) {
+                    return true;
+                }
                 SetWindowPos(h, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 SetWindowPos(h, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 ShowWindow(h, 0);
@@ -96,16 +133,38 @@ public class PptWin32 {
         }, IntPtr.Zero);
     }
 
-    public static void WakeStageDisplay() {
+    public static void WakeStageDisplay(bool topmost) {
         EnumWindows(delegate (IntPtr h, IntPtr l) {
             StringBuilder tb = new StringBuilder(512);
             GetWindowText(h, tb, 512);
             string title = tb.ToString();
             if (title.IndexOf("Stage Display", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                title.IndexOf("第二螢幕零雜訊放映艙", StringComparison.OrdinalIgnoreCase) >= 0) {
+                title.IndexOf("\u7b2c\u4e8c\u87a2\u5e55\u96f6\u96dc\u8a0a\u653e\u6620\u8259", StringComparison.OrdinalIgnoreCase) >= 0) {
                 ShowWindow(h, 8);
                 SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
-                SetWindowPos(h, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+                if (!topmost) {
+                    SetWindowPos(h, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+                }
+            }
+            return true;
+        }, IntPtr.Zero);
+    }
+
+    public static void RelocateStageDisplay(int x, int y, int w, int h, bool hideWindow, bool topmost) {
+        EnumWindows(delegate (IntPtr hwnd, IntPtr l) {
+            StringBuilder tb = new StringBuilder(512);
+            GetWindowText(hwnd, tb, 512);
+            string title = tb.ToString();
+            if (title.IndexOf("Stage Display [Standalone]", StringComparison.OrdinalIgnoreCase) >= 0) {
+                if (hideWindow) {
+                    SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    ShowWindow(hwnd, 0);
+                } else {
+                    ShowWindow(hwnd, 8);
+                    IntPtr insertAfter = topmost ? HWND_TOPMOST : HWND_NOTOPMOST;
+                    SetWindowPos(hwnd, insertAfter, x, y, w, h, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+                }
             }
             return true;
         }, IntPtr.Zero);
@@ -175,32 +234,102 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
 $script:globalPreviewsDir = ""
+$script:pipVisible = $true
 
 function Get-TargetScreen {
-    $screens = [System.Windows.Forms.Screen]::AllScreens
+    $rawMons = [PptWin32]::GetLiveMonitors()
+    $screens = @()
+    foreach ($m in $rawMons) {
+        $w = $m.rcMonitor.Right - $m.rcMonitor.Left
+        $h = $m.rcMonitor.Bottom - $m.rcMonitor.Top
+        $ww = $m.rcWork.Right - $m.rcWork.Left
+        $wh = $m.rcWork.Bottom - $m.rcWork.Top
+        $screens += [PSCustomObject]@{
+            DeviceName = $m.szDevice
+            Primary    = (($m.dwFlags -band 1) -ne 0)
+            Bounds     = [PSCustomObject]@{
+                X      = $m.rcMonitor.Left
+                Y      = $m.rcMonitor.Top
+                Width  = $w
+                Height = $h
+            }
+            WorkArea   = [PSCustomObject]@{
+                X      = $m.rcWork.Left
+                Y      = $m.rcWork.Top
+                Width  = if ($ww -gt 0) { $ww } else { $w }
+                Height = if ($wh -gt 0) { $wh } else { $h }
+            }
+        }
+    }
+    if ($screens.Count -eq 0) {
+        foreach ($s in [System.Windows.Forms.Screen]::AllScreens) {
+            $screens += [PSCustomObject]@{
+                DeviceName = $s.DeviceName
+                Primary    = [bool]$s.Primary
+                Bounds     = [PSCustomObject]@{ X = $s.Bounds.X; Y = $s.Bounds.Y; Width = $s.Bounds.Width; Height = $s.Bounds.Height }
+                WorkArea   = [PSCustomObject]@{ X = $s.WorkingArea.X; Y = $s.WorkingArea.Y; Width = $s.WorkingArea.Width; Height = $s.WorkingArea.Height }
+            }
+        }
+    }
 
+    $chosen = $null
     # 1. Explicit display name via environment variable
     if (-not [string]::IsNullOrEmpty($env:TARGET_DISPLAY)) {
         $cleanTarget = $env:TARGET_DISPLAY.Trim()
-        $matched = $screens | Where-Object {
+        $chosen = $screens | Where-Object {
             $_.DeviceName -eq $cleanTarget -or
             $_.DeviceName.EndsWith($cleanTarget) -or
             ($_.DeviceName -replace '[^0-9]', '') -eq ($cleanTarget -replace '[^0-9]', '')
         } | Select-Object -First 1
-        if ($null -ne $matched) { return $matched }
     }
 
     # 2. Filter non-primary screens and pick highest resolution/area (broadcast 16:9 priority)
-    $secList = @($screens | Where-Object { -not $_.Primary })
-    if ($secList.Count -gt 0) {
-        $best = $secList | Sort-Object -Descending { ($_.Bounds.Width * $_.Bounds.Height) } | Select-Object -First 1
-        if ($null -ne $best) { return $best }
+    if ($null -eq $chosen) {
+        $secList = @($screens | Where-Object { -not $_.Primary })
+        if ($secList.Count -gt 0) {
+            $chosen = $secList | Sort-Object -Descending { ($_.Bounds.Width * $_.Bounds.Height) } | Select-Object -First 1
+        }
     }
 
     # 3. Fallback to primary screen
-    $pri = $screens | Where-Object { $_.Primary } | Select-Object -First 1
-    if ($null -ne $pri) { return $pri }
-    return $screens[0]
+    if ($null -eq $chosen) {
+        $chosen = $screens | Where-Object { $_.Primary } | Select-Object -First 1
+        if ($null -eq $chosen) { $chosen = $screens[0] }
+    }
+
+    if (-not [bool]$chosen.Primary) {
+        return [PSCustomObject]@{
+            DeviceName   = $chosen.DeviceName
+            Primary      = $false
+            IsPipStage   = $false
+            PipVisible   = $true
+            Bounds       = $chosen.Bounds
+            FullBounds   = $chosen.Bounds
+            WorkArea     = $chosen.WorkArea
+            MonitorCount = $screens.Count
+        }
+    }
+
+    # Single-screen A2 mode: downgrade target stage rectangle to 16:9 bottom-right PiP window
+    $mB = $chosen.Bounds
+    $wA = if ($null -ne $chosen.WorkArea -and $chosen.WorkArea.Width -gt 0) { $chosen.WorkArea } else { $mB }
+    $targetW = [int][Math]::Round([double]$mB.Width * (560.0 / 1920.0))
+    $maxAllowedW = [Math]::Max(240, [int]$wA.Width - 20 - 16)
+    $pipW = [Math]::Max([Math]::Min(400, $maxAllowedW), [Math]::Min(640, [Math]::Min($maxAllowedW, $targetW)))
+    $pipH = [Math]::Max(180, [int][Math]::Round([double]$pipW * 9.0 / 16.0))
+    $pipX = [Math]::Max([int]$wA.X, ([int]$wA.X + [int]$wA.Width) - $pipW - 20)
+    $pipY = [Math]::Max([int]$wA.Y, ([int]$wA.Y + [int]$wA.Height) - $pipH - 16)
+
+    return [PSCustomObject]@{
+        DeviceName   = $chosen.DeviceName
+        Primary      = $true
+        IsPipStage   = $true
+        PipVisible   = [bool]$script:pipVisible
+        Bounds       = [PSCustomObject]@{ X = $pipX; Y = $pipY; Width = $pipW; Height = $pipH }
+        FullBounds   = $mB
+        WorkArea     = $wA
+        MonitorCount = $screens.Count
+    }
 }
 
 function Get-TopWindowInfoAtTargetScreenCenter {
@@ -244,21 +373,42 @@ function Place-SlideShowOnTargetScreen($entry, [bool]$bringToFront) {
     $hwnd = $entry.hwnd
     $scr = Get-TargetScreen
     $b = $scr.Bounds
+    $isPip = [bool]$scr.IsPipStage
+    if ($isPip -and (-not $script:pipVisible)) {
+        Park-SlideShowOffScreen $entry
+        return
+    }
     $rc = New-Object PptWin32+RECT
     [PptWin32]::GetWindowRect($hwnd, [ref]$rc) | Out-Null
 
     $needsMove = ($rc.Left -ne $b.X) -or ($rc.Top -ne $b.Y) -or (($rc.Right - $rc.Left) -ne $b.Width) -or (($rc.Bottom - $rc.Top) -ne $b.Height)
     if ($bringToFront) {
-        [PptWin32]::ShowWindow($hwnd, 5) | Out-Null
-        if ($needsMove) {
-            [PptWin32]::SetWindowPos($hwnd, [PptWin32]::HWND_NOTOPMOST, $b.X, $b.Y, $b.Width, $b.Height, [PptWin32]::SWP_SHOWWINDOW) | Out-Null
-            [PptWin32]::SetWindowPos($hwnd, [PptWin32]::HWND_TOPMOST, $b.X, $b.Y, $b.Width, $b.Height, [PptWin32]::SWP_SHOWWINDOW) | Out-Null
+        if ($isPip) {
+            [PptWin32]::ShowWindow($hwnd, 8) | Out-Null
+            $pipFlags = [PptWin32]::SWP_SHOWWINDOW -bor [PptWin32]::SWP_NOACTIVATE
+            if ($needsMove) {
+                [PptWin32]::SetWindowPos($hwnd, [PptWin32]::HWND_NOTOPMOST, $b.X, $b.Y, $b.Width, $b.Height, $pipFlags) | Out-Null
+                [PptWin32]::SetWindowPos($hwnd, [PptWin32]::HWND_TOPMOST, $b.X, $b.Y, $b.Width, $b.Height, $pipFlags) | Out-Null
+            }
+            else {
+                $noMovePipFlags = [PptWin32]::SWP_NOMOVE -bor [PptWin32]::SWP_NOSIZE -bor $pipFlags
+                [PptWin32]::SetWindowPos($hwnd, [PptWin32]::HWND_NOTOPMOST, 0, 0, 0, 0, $noMovePipFlags) | Out-Null
+                [PptWin32]::SetWindowPos($hwnd, [PptWin32]::HWND_TOPMOST, 0, 0, 0, 0, $noMovePipFlags) | Out-Null
+            }
+            try { $entry.ssw.Activate() } catch {}
         }
         else {
-            [PptWin32]::SetWindowPos($hwnd, [PptWin32]::HWND_NOTOPMOST, 0, 0, 0, 0, ([PptWin32]::SWP_NOMOVE -bor [PptWin32]::SWP_NOSIZE -bor [PptWin32]::SWP_SHOWWINDOW)) | Out-Null
-            [PptWin32]::SetWindowPos($hwnd, [PptWin32]::HWND_TOPMOST, 0, 0, 0, 0, ([PptWin32]::SWP_NOMOVE -bor [PptWin32]::SWP_NOSIZE -bor [PptWin32]::SWP_SHOWWINDOW)) | Out-Null
+            [PptWin32]::ShowWindow($hwnd, 5) | Out-Null
+            if ($needsMove) {
+                [PptWin32]::SetWindowPos($hwnd, [PptWin32]::HWND_NOTOPMOST, $b.X, $b.Y, $b.Width, $b.Height, [PptWin32]::SWP_SHOWWINDOW) | Out-Null
+                [PptWin32]::SetWindowPos($hwnd, [PptWin32]::HWND_TOPMOST, $b.X, $b.Y, $b.Width, $b.Height, [PptWin32]::SWP_SHOWWINDOW) | Out-Null
+            }
+            else {
+                [PptWin32]::SetWindowPos($hwnd, [PptWin32]::HWND_NOTOPMOST, 0, 0, 0, 0, ([PptWin32]::SWP_NOMOVE -bor [PptWin32]::SWP_NOSIZE -bor [PptWin32]::SWP_SHOWWINDOW)) | Out-Null
+                [PptWin32]::SetWindowPos($hwnd, [PptWin32]::HWND_TOPMOST, 0, 0, 0, 0, ([PptWin32]::SWP_NOMOVE -bor [PptWin32]::SWP_NOSIZE -bor [PptWin32]::SWP_SHOWWINDOW)) | Out-Null
+            }
+            try { $entry.ssw.Activate() } catch {}
         }
-        try { $entry.ssw.Activate() } catch {}
     }
     else {
         [PptWin32]::ShowWindow($hwnd, 8) | Out-Null
@@ -288,8 +438,10 @@ function Capture-WindowLivePng([IntPtr]$hwnd, [string]$outPath) {
 
     $nonBlankSamples = 0
     $bgPx = $bmp.GetPixel([int]($w * 0.08), [int]($ht * 0.5))
-    for ($sx = [int]($w * 0.15); $sx -lt [int]($w * 0.85); $sx += 8) {
-        for ($sy = [int]($ht * 0.2); $sy -lt [int]($ht * 0.8); $sy += 8) {
+    $stepX = [Math]::Max(2, [int][Math]::Round(8.0 * ([double]$w / 1920.0)))
+    $stepY = [Math]::Max(2, [int][Math]::Round(8.0 * ([double]$ht / 1080.0)))
+    for ($sx = [int]($w * 0.15); $sx -lt [int]($w * 0.85); $sx += $stepX) {
+        for ($sy = [int]($ht * 0.2); $sy -lt [int]($ht * 0.8); $sy += $stepY) {
             $px = $bmp.GetPixel($sx, $sy)
             if ($px.R -lt 200 -and $px.R -gt 0) {
                 $nonBlankSamples++
@@ -336,6 +488,10 @@ function Restore-ControllerFocus {
     if ($script:lastControllerHwnd -ne [IntPtr]::Zero) {
         [PptWin32]::RestoreFocus($script:lastControllerHwnd)
     }
+    $scrNow = Get-TargetScreen
+    if ($scrNow.IsPipStage -and (-not $script:pipVisible)) {
+        return
+    }
     if ($script:stageMode -eq "ppt" -and $script:slots.pgm -and $script:openDecks.ContainsKey($script:slots.pgm)) {
         $pgmHwnd = $script:openDecks[$script:slots.pgm].hwnd
         if ($pgmHwnd -ne [IntPtr]::Zero) {
@@ -345,22 +501,83 @@ function Restore-ControllerFocus {
 }
 
 function Ensure-PptApp {
+    if ($null -ne $script:pptApp) {
+        $ver = ""
+        try { $ver = [string]$script:pptApp.Version } catch { $ver = "" }
+        if ([string]::IsNullOrWhiteSpace($ver)) {
+            $script:pptApp = $null
+            $script:openDecks = @{}
+        }
+    }
     if ($null -eq $script:pptApp) {
         $script:pptApp = New-Object -ComObject PowerPoint.Application
+        try { $script:pptApp.DisplayAlerts = 1 } catch {}
+        try { $script:pptApp.AutomationSecurity = 1 } catch {}
     }
     return $script:pptApp
+}
+
+function Ensure-DeckPresAlive($entry) {
+    if ($null -eq $entry) { return $false }
+    $app = Ensure-PptApp
+    if ($null -ne $entry.pres) {
+        $alive = $false
+        try {
+            $slidesObj = $entry.pres.Slides
+            $ssSettings = $entry.pres.SlideShowSettings
+            if ($null -ne $slidesObj -and $null -ne $ssSettings -and [int]$slidesObj.Count -ge 1) {
+                $alive = $true
+            }
+        }
+        catch {
+            $alive = $false
+        }
+        if ($alive) {
+            return $true
+        }
+        $entry.pres = $null
+        $entry.ssw = $null
+        $entry.hwnd = [IntPtr]::Zero
+        $entry.macroActive = $false
+    }
+    if ([string]::IsNullOrWhiteSpace([string]$entry.filePath) -or -not (Test-Path ([string]$entry.filePath))) {
+        return $false
+    }
+    try {
+        $reopened = $app.Presentations.Open([string]$entry.filePath, -1, 0, 0)
+        if ($null -eq $reopened -or $null -eq $reopened.SlideShowSettings) {
+            return $false
+        }
+        $entry.pres = $reopened
+        $entry.slideCount = [int]$reopened.Slides.Count
+        return $true
+    }
+    catch {
+        return $false
+    }
 }
 
 function Ensure-DeckLoaded([string]$deckId, [string]$filePath, [string]$previewsDir) {
     $script:globalPreviewsDir = $previewsDir
     $app = Ensure-PptApp
+    $prevSavedSlide = 1
     if ($script:openDecks.ContainsKey($deckId)) {
         $entry = $script:openDecks[$deckId]
-        try {
-            $null = $entry.pres.Slides.Count
-            return $entry
+        if (-not [string]::IsNullOrEmpty($previewsDir)) {
+            $entry.previewsDir = $previewsDir
         }
-        catch {
+        $prevSavedSlide = if ($entry.savedSlide -ge 1) { [int]$entry.savedSlide } else { 1 }
+        $samePath = [string]::Equals([string]$entry.filePath, [string]$filePath, [System.StringComparison]::OrdinalIgnoreCase)
+        if ($samePath) {
+            if (Ensure-DeckPresAlive $entry) {
+                return $entry
+            }
+            $script:openDecks.Remove($deckId)
+        }
+        else {
+            Stop-DeckMacros $entry
+            Close-SlideShowWindow $entry
+            try { if ($null -ne $entry.pres) { $entry.pres.Close() } } catch {}
             $script:openDecks.Remove($deckId)
         }
     }
@@ -383,7 +600,8 @@ function Ensure-DeckLoaded([string]$deckId, [string]$filePath, [string]$previews
                 $clicks = @($cachedMeta.slideClicks)
                 $loadedFromCache = $true
             }
-        } catch {}
+        }
+        catch {}
     }
 
     if (-not $loadedFromCache) {
@@ -400,7 +618,8 @@ function Ensure-DeckLoaded([string]$deckId, [string]$filePath, [string]$previews
                     }
                     $cCount = if ($clickTriggers -gt 0) { $clickTriggers } else { $ms.Count }
                 }
-            } catch {}
+            }
+            catch {}
             $clicks += $cCount
             $pngPath = Join-Path $deckPrevDir ("slide-" + $i + ".png")
             if (-not (Test-Path $pngPath)) {
@@ -409,22 +628,135 @@ function Ensure-DeckLoaded([string]$deckId, [string]$filePath, [string]$previews
         }
         try {
             @{ slideCount = $count; slideClicks = $clicks } | ConvertTo-Json -Compress | Set-Content -Path $clicksMetaPath -Encoding UTF8
-        } catch {}
+        }
+        catch {}
     }
 
     $baseName = [System.IO.Path]::GetFileNameWithoutExtension($filePath)
     $entry = @{
         deckId      = $deckId
         filePath    = $filePath
+        previewsDir = $previewsDir
         baseName    = $baseName
         pres        = $pres
         ssw         = $null
         hwnd        = [IntPtr]::Zero
         slideCount  = $count
         slideClicks = $clicks
+        savedSlide  = [Math]::Max(1, [Math]::Min($count, $prevSavedSlide))
+        macroActive = $false
     }
     $script:openDecks[$deckId] = $entry
     return $entry
+}
+
+function Stop-DeckMacros($entry) {
+    if ($null -eq $entry -or $null -eq $entry.pres) { return }
+    $app = Ensure-PptApp
+    $presName = ""
+    try { $presName = [string]$entry.pres.Name } catch { return }
+    if ([string]::IsNullOrEmpty($presName)) { return }
+    foreach ($stopName in @("StopClockForCurrentPresentation", "StopAllTimers")) {
+        try {
+            $ref = "$presName!$stopName"
+            [System.__ComObject].InvokeMember(
+                "Run",
+                [System.Reflection.BindingFlags]::InvokeMethod,
+                $null,
+                $app,
+                @([string]$ref)
+            ) | Out-Null
+        }
+        catch {}
+    }
+    $entry.macroActive = $false
+}
+
+function Park-SlideShowOffScreen($entry) {
+    if ($null -eq $entry -or $entry.hwnd -eq [IntPtr]::Zero) { return }
+    $hwnd = $entry.hwnd
+    [PptWin32]::ShowWindow($hwnd, 8) | Out-Null
+    [PptWin32]::SetWindowPos(
+        $hwnd,
+        [PptWin32]::HWND_BOTTOM,
+        -20000,
+        -20000,
+        1280,
+        720,
+        ([PptWin32]::SWP_NOACTIVATE -bor [PptWin32]::SWP_SHOWWINDOW)
+    ) | Out-Null
+}
+
+function Close-SlideShowWindow($entry) {
+    if ($null -eq $entry) { return }
+    if ($entry.macroActive -eq $true) {
+        Stop-DeckMacros $entry
+    }
+    if ($null -ne $entry.ssw) {
+        try {
+            $pos = [int]$entry.ssw.View.CurrentShowPosition
+            if ($pos -ge 1 -and $pos -le $entry.slideCount) {
+                $entry.savedSlide = $pos
+            }
+        }
+        catch {}
+        try { $entry.ssw.View.Exit() } catch {}
+    }
+    if ($entry.hwnd -ne [IntPtr]::Zero) {
+        try {
+            [PptWin32]::SetWindowPos($entry.hwnd, [PptWin32]::HWND_NOTOPMOST, 0, 0, 0, 0, ([PptWin32]::SWP_NOMOVE -bor [PptWin32]::SWP_NOSIZE -bor [PptWin32]::SWP_NOACTIVATE)) | Out-Null
+            [PptWin32]::ShowWindow($entry.hwnd, 0) | Out-Null
+        }
+        catch {}
+    }
+    $entry.ssw = $null
+    $entry.hwnd = [IntPtr]::Zero
+}
+
+function Ensure-OffScreenSlideShowWindow($entry) {
+    if ($null -ne $entry.ssw) {
+        try {
+            $null = $entry.ssw.View.CurrentShowPosition
+            if ($entry.hwnd -eq [IntPtr]::Zero) {
+                $entry.hwnd = Find-SlideShowHwnd $entry.baseName
+            }
+            Park-SlideShowOffScreen $entry
+            return $entry.ssw
+        }
+        catch {
+            $entry.ssw = $null
+            $entry.hwnd = [IntPtr]::Zero
+        }
+    }
+    Save-ControllerFocus
+    if (-not (Ensure-DeckPresAlive $entry)) {
+        Restore-ControllerFocus
+        return $null
+    }
+    $pres = $entry.pres
+    $pres.SlideShowSettings.ShowPresenterView = 0
+    $pres.SlideShowSettings.ShowType = 1
+    $ssw = $pres.SlideShowSettings.Run()
+    $hwnd = [IntPtr]::Zero
+    for ($retry = 0; $retry -lt 40; $retry++) {
+        $hwnd = Find-SlideShowHwnd $entry.baseName
+        if ($hwnd -ne [IntPtr]::Zero) { break }
+        Start-Sleep -Milliseconds 15
+    }
+    $entry.ssw = $ssw
+    $entry.hwnd = $hwnd
+    Park-SlideShowOffScreen $entry
+    if ($null -ne $ssw -and $entry.savedSlide -gt 1 -and $entry.savedSlide -le $entry.slideCount) {
+        try {
+            $ssw.View.GotoSlide([int]$entry.savedSlide, -1)
+        }
+        catch {
+            try { $ssw.View.GotoSlide([int]$entry.savedSlide) } catch {}
+        }
+        Park-SlideShowOffScreen $entry
+    }
+    Restore-ControllerFocus
+    return $ssw
 }
 
 function Ensure-SlideShowWindow($entry, [bool]$isBackground = $false) {
@@ -445,66 +777,187 @@ function Ensure-SlideShowWindow($entry, [bool]$isBackground = $false) {
         return $null
     }
     Save-ControllerFocus
+    if (-not (Ensure-DeckPresAlive $entry)) {
+        Restore-ControllerFocus
+        return $null
+    }
     $pres = $entry.pres
     $pres.SlideShowSettings.ShowPresenterView = 0
     $pres.SlideShowSettings.ShowType = 1
     $ssw = $pres.SlideShowSettings.Run()
+    $hwnd = [IntPtr]::Zero
     for ($retry = 0; $retry -lt 12; $retry++) {
         Start-Sleep -Milliseconds 80
         $hwnd = Find-SlideShowHwnd $entry.baseName
         if ($hwnd -ne [IntPtr]::Zero) { break }
     }
+    if ($null -ne $ssw -and $entry.savedSlide -gt 1 -and $entry.savedSlide -le $entry.slideCount) {
+        try {
+            $ssw.View.GotoSlide([int]$entry.savedSlide, -1)
+        }
+        catch {
+            try { $ssw.View.GotoSlide([int]$entry.savedSlide) } catch {}
+        }
+    }
     $entry.ssw = $ssw
     $entry.hwnd = $hwnd
+    $scrNow = Get-TargetScreen
+    if ($scrNow.IsPipStage -and $hwnd -ne [IntPtr]::Zero) {
+        if (-not $script:pipVisible) {
+            Park-SlideShowOffScreen $entry
+        }
+        else {
+            $b = $scrNow.Bounds
+            [PptWin32]::ShowWindow($hwnd, 8) | Out-Null
+            [PptWin32]::SetWindowPos($hwnd, [PptWin32]::HWND_TOPMOST, $b.X, $b.Y, $b.Width, $b.Height, ([PptWin32]::SWP_SHOWWINDOW -bor [PptWin32]::SWP_NOACTIVATE)) | Out-Null
+        }
+    }
     return $ssw
+}
+
+function Invoke-DeckMacro($entry, [string]$macroName, [int]$slideNum, [bool]$offScreen) {
+    if ($null -eq $entry -or [string]::IsNullOrWhiteSpace($macroName)) { return $false }
+    if (-not (Ensure-DeckPresAlive $entry)) { return $false }
+    $app = Ensure-PptApp
+    if ($slideNum -ge 1 -and $slideNum -le $entry.slideCount) {
+        $entry.savedSlide = $slideNum
+    }
+    $ssw = if ($offScreen) { Ensure-OffScreenSlideShowWindow $entry } else { Ensure-SlideShowWindow $entry $false }
+    if ($null -ne $ssw -and $slideNum -ge 1 -and $slideNum -le $entry.slideCount) {
+        $curPos = 0
+        try { $curPos = [int]$ssw.View.CurrentShowPosition } catch {}
+        if ($curPos -ne $slideNum) {
+            try { $ssw.View.GotoSlide($slideNum, -1) } catch { try { $ssw.View.GotoSlide($slideNum) } catch {} }
+        }
+        if ($offScreen) {
+            Park-SlideShowOffScreen $entry
+        }
+    }
+
+    $presName = ""
+    try { $presName = [string]$entry.pres.Name } catch { return $false }
+    $macroRef = "$presName!$($macroName.Trim())"
+    $ok = $false
+    try {
+        [System.__ComObject].InvokeMember(
+            "Run",
+            [System.Reflection.BindingFlags]::InvokeMethod,
+            $null,
+            $app,
+            @([string]$macroRef)
+        ) | Out-Null
+        $entry.macroActive = $true
+        $ok = $true
+    }
+    catch {
+        $ok = $false
+    }
+
+    if ($ok -and $macroName -match 'Clock') {
+        try {
+            [System.__ComObject].InvokeMember(
+                "Run",
+                [System.Reflection.BindingFlags]::InvokeMethod,
+                $null,
+                $app,
+                @([string]"$presName!Module1.TimerCallback")
+            ) | Out-Null
+        }
+        catch {}
+    }
+
+    if ($offScreen) {
+        Park-SlideShowOffScreen $entry
+    }
+    else {
+        Sync-WindowZOrder
+    }
+    Start-Sleep -Milliseconds 120
+    return $ok
 }
 
 function Sync-WindowZOrder {
     $pgmId = $script:slots.pgm
     $pvwId = $script:slots.pvw
 
-    if ($script:stageMode -eq "amrtf") {
-        foreach ($k in $script:openDecks.Keys) {
-            $h = $script:openDecks[$k].hwnd
-            if ($h -ne [IntPtr]::Zero) {
-                [PptWin32]::SetWindowPos($h, [PptWin32]::HWND_NOTOPMOST, 0, 0, 0, 0, ([PptWin32]::SWP_NOMOVE -bor [PptWin32]::SWP_NOSIZE -bor [PptWin32]::SWP_NOACTIVATE)) | Out-Null
-                [PptWin32]::SetWindowPos($h, [PptWin32]::HWND_BOTTOM, 0, 0, 0, 0, ([PptWin32]::SWP_NOMOVE -bor [PptWin32]::SWP_NOSIZE -bor [PptWin32]::SWP_NOACTIVATE)) | Out-Null
-                [PptWin32]::ShowWindow($h, 0) | Out-Null
+    if ($script:stageMode -eq "amrtf" -or $script:stageMode -eq "web") {
+        foreach ($k in @($script:openDecks.Keys)) {
+            $e = $script:openDecks[$k]
+            if ($null -ne $pvwId -and $k -eq $pvwId -and $e.macroActive -eq $true -and $null -ne $e.ssw) {
+                Park-SlideShowOffScreen $e
+            }
+            elseif ($e.filePath -match '\.(pptm|ppsm)$') {
+                Close-SlideShowWindow $e
+            }
+            else {
+                $h = $e.hwnd
+                if ($h -ne [IntPtr]::Zero) {
+                    [PptWin32]::SetWindowPos($h, [PptWin32]::HWND_NOTOPMOST, 0, 0, 0, 0, ([PptWin32]::SWP_NOMOVE -bor [PptWin32]::SWP_NOSIZE -bor [PptWin32]::SWP_NOACTIVATE)) | Out-Null
+                    [PptWin32]::SetWindowPos($h, [PptWin32]::HWND_BOTTOM, 0, 0, 0, 0, ([PptWin32]::SWP_NOMOVE -bor [PptWin32]::SWP_NOSIZE -bor [PptWin32]::SWP_NOACTIVATE)) | Out-Null
+                    [PptWin32]::ShowWindow($h, 0) | Out-Null
+                }
             }
         }
         [PptWin32]::HideAllSlideShows()
-        $scr = Get-TargetScreen
-        $b = $scr.Bounds
-        [PptWin32]::ShowAmrtfOnTargetScreen($b.X, $b.Y, $b.Width, $b.Height)
         return
     }
-
-    [PptWin32]::HideAmrtfWindow()
 
     if ($script:stageMode -ne "ppt" -and $script:stageMode -ne "black") {
-        foreach ($k in $script:openDecks.Keys) {
-            $h = $script:openDecks[$k].hwnd
-            if ($h -ne [IntPtr]::Zero) {
-                [PptWin32]::SetWindowPos($h, [PptWin32]::HWND_NOTOPMOST, 0, 0, 0, 0, ([PptWin32]::SWP_NOMOVE -bor [PptWin32]::SWP_NOSIZE -bor [PptWin32]::SWP_NOACTIVATE)) | Out-Null
-                [PptWin32]::SetWindowPos($h, [PptWin32]::HWND_BOTTOM, 0, 0, 0, 0, ([PptWin32]::SWP_NOMOVE -bor [PptWin32]::SWP_NOSIZE -bor [PptWin32]::SWP_NOACTIVATE)) | Out-Null
-                [PptWin32]::ShowWindow($h, 0) | Out-Null
+        $isStandbyMode = ($script:stageMode -eq "empty" -or $script:stageMode -eq "kv")
+        foreach ($k in @($script:openDecks.Keys)) {
+            $e = $script:openDecks[$k]
+            if ($null -ne $pvwId -and $k -eq $pvwId -and $e.macroActive -eq $true -and $null -ne $e.ssw) {
+                Park-SlideShowOffScreen $e
+            }
+            elseif ($isStandbyMode -or ($e.filePath -match '\.(pptm|ppsm)$')) {
+                Close-SlideShowWindow $e
+            }
+            else {
+                $h = $e.hwnd
+                if ($h -ne [IntPtr]::Zero) {
+                    [PptWin32]::SetWindowPos($h, [PptWin32]::HWND_NOTOPMOST, 0, 0, 0, 0, ([PptWin32]::SWP_NOMOVE -bor [PptWin32]::SWP_NOSIZE -bor [PptWin32]::SWP_NOACTIVATE)) | Out-Null
+                    [PptWin32]::SetWindowPos($h, [PptWin32]::HWND_BOTTOM, 0, 0, 0, 0, ([PptWin32]::SWP_NOMOVE -bor [PptWin32]::SWP_NOSIZE -bor [PptWin32]::SWP_NOACTIVATE)) | Out-Null
+                    [PptWin32]::ShowWindow($h, 0) | Out-Null
+                }
             }
         }
         [PptWin32]::HideAllSlideShows()
-        [PptWin32]::WakeStageDisplay()
+        $scrNow = Get-TargetScreen
+        $bNow = $scrNow.Bounds
+        if ($scrNow.IsPipStage) {
+            [PptWin32]::RelocateStageDisplay($bNow.X, $bNow.Y, $bNow.Width, $bNow.Height, (-not $script:pipVisible), $true)
+        }
+        else {
+            [PptWin32]::WakeStageDisplay($false)
+        }
         return
     }
 
+    $scrNow = Get-TargetScreen
+    $isSinglePrimaryScreen = [bool]$scrNow.Primary
+    $isPipHidden = ($isSinglePrimaryScreen -and (-not $script:pipVisible))
     if ($null -ne $pvwId -and $pvwId -ne $pgmId -and $script:openDecks.ContainsKey($pvwId)) {
         $pvwEntry = $script:openDecks[$pvwId]
-        Ensure-SlideShowWindow $pvwEntry | Out-Null
-        Place-SlideShowOnTargetScreen $pvwEntry $false
+        if ($isSinglePrimaryScreen) {
+            if ($pvwEntry.macroActive -eq $true -and $null -ne $pvwEntry.ssw) {
+                Park-SlideShowOffScreen $pvwEntry
+            }
+        }
+        else {
+            Ensure-SlideShowWindow $pvwEntry $true | Out-Null
+            Place-SlideShowOnTargetScreen $pvwEntry $false
+        }
     }
 
     if ($null -ne $pgmId -and $script:openDecks.ContainsKey($pgmId)) {
         $pgmEntry = $script:openDecks[$pgmId]
-        Ensure-SlideShowWindow $pgmEntry | Out-Null
-        Place-SlideShowOnTargetScreen $pgmEntry $true
+        if ($isPipHidden) {
+            Ensure-OffScreenSlideShowWindow $pgmEntry | Out-Null
+        }
+        else {
+            Ensure-SlideShowWindow $pgmEntry $false | Out-Null
+            Place-SlideShowOnTargetScreen $pgmEntry $true
+        }
     }
 }
 
@@ -513,42 +966,68 @@ function Get-SlotRuntime($deckId, [string]$slotTag = "pgm") {
         return $null
     }
     $entry = $script:openDecks[$deckId]
-    if ($script:stageMode -ne "ppt" -and $script:stageMode -ne "black" -and $null -eq $entry.ssw) {
+    $isMacroPvwLive = ($slotTag -eq "pvw" -and $entry.macroActive -eq $true -and $null -ne $entry.ssw -and $entry.hwnd -ne [IntPtr]::Zero)
+    if ((($script:stageMode -ne "ppt" -and $script:stageMode -ne "black") -or ($slotTag -eq "pvw" -and $script:stageMode -ne "ppt")) -and (-not $isMacroPvwLive)) {
+        $savedPos = if ($entry.savedSlide -ge 1 -and $entry.savedSlide -le $entry.slideCount) { [int]$entry.savedSlide } else { 1 }
+        if ($null -ne $entry.ssw) {
+            try {
+                $curSswPos = [int]$entry.ssw.View.CurrentShowPosition
+                if ($curSswPos -ge 1 -and $curSswPos -le $entry.slideCount) {
+                    $savedPos = $curSswPos
+                    $entry.savedSlide = $curSswPos
+                }
+            }
+            catch {}
+        }
+        $cCnt = 0
+        if ($entry.slideClicks -and $entry.slideClicks.Count -ge $savedPos) {
+            $cCnt = [int]$entry.slideClicks[$savedPos - 1]
+        }
+        $topInfoIdle = Get-TopWindowInfoAtTargetScreenCenter
         return @{
             deckId         = $deckId
             hwnd           = 0
-            topCenterHwnd  = 0
-            topCenterClass = ""
-            topCenterTitle = ""
+            topCenterHwnd  = $topInfoIdle.hwnd
+            topCenterClass = $topInfoIdle.className
+            topCenterTitle = $topInfoIdle.title
             visible        = $false
             rect           = @{ x = 0; y = 0; width = 0; height = 0 }
-            currentSlide   = 1
+            currentSlide   = $savedPos
             totalSlides    = $entry.slideCount
             clickIndex     = 0
-            clickCount     = if ($entry.slideClicks -and $entry.slideClicks.Count -gt 0) { [int]$entry.slideClicks[0] } else { 0 }
+            clickCount     = $cCnt
             livePreviewUrl = $null
+            macroActive    = [bool]$entry.macroActive
         }
     }
-    $ssw = Ensure-SlideShowWindow $entry
-    $pos = 1
+    $ssw = if ($isMacroPvwLive) { $entry.ssw } else { Ensure-SlideShowWindow $entry ($slotTag -eq "pvw") }
+    $pos = if ($entry.savedSlide -ge 1 -and $entry.savedSlide -le $entry.slideCount) { [int]$entry.savedSlide } else { 1 }
     $clickIdx = 0
     $clickCnt = 0
-    try { $pos = [int]$ssw.View.CurrentShowPosition } catch {}
+    try {
+        $pos = [int]$ssw.View.CurrentShowPosition
+        if ($pos -ge 1 -and $pos -le $entry.slideCount) {
+            $entry.savedSlide = $pos
+        }
+    }
+    catch {}
     try { $clickIdx = [int]$ssw.View.GetClickIndex() } catch {}
     try { $clickCnt = [int]$ssw.View.GetClickCount() } catch {}
     $rc = New-Object PptWin32+RECT
     $vis = $false
     $liveUrl = $null
+    $targetPrevDir = if (-not [string]::IsNullOrEmpty($entry.previewsDir)) { $entry.previewsDir } else { $script:globalPreviewsDir }
     if ($entry.hwnd -ne [IntPtr]::Zero) {
         [PptWin32]::GetWindowRect($entry.hwnd, [ref]$rc) | Out-Null
         $vis = [PptWin32]::IsWindowVisible($entry.hwnd)
-        if ($vis -and (-not [string]::IsNullOrEmpty($script:globalPreviewsDir))) {
+        if ($vis -and ($script:stageMode -eq "ppt" -or $isMacroPvwLive) -and (-not [string]::IsNullOrEmpty($targetPrevDir))) {
             $liveFile = "_live_" + $slotTag + ".png"
-            $livePath = Join-Path $script:globalPreviewsDir $liveFile
+            $livePath = Join-Path $targetPrevDir $liveFile
             $capRes = Capture-WindowLivePng $entry.hwnd $livePath
             if ($capRes.ok) {
                 $ts = [DateTimeOffset]::Now.ToUnixTimeMilliseconds()
-                $liveUrl = "/previews/" + $liveFile + "?t=" + $ts
+                $urlPrefix = if ($targetPrevDir -match '(^|[\\/])media-pool([\\/]|$)') { "/media-pool/previews/" } else { "/previews/" }
+                $liveUrl = $urlPrefix + $liveFile + "?t=" + $ts
             }
         }
     }
@@ -571,6 +1050,7 @@ function Get-SlotRuntime($deckId, [string]$slotTag = "pgm") {
         clickIndex     = $clickIdx
         clickCount     = $clickCnt
         livePreviewUrl = $liveUrl
+        macroActive    = [bool]$entry.macroActive
     }
 }
 
@@ -581,16 +1061,283 @@ function Send-Response($obj) {
     [Console]::Out.Flush()
 }
 
+function Resolve-HyperlinkSlideIndex($entry, [string]$subAddress) {
+    if ($null -eq $entry -or [string]::IsNullOrWhiteSpace($subAddress)) { return 0 }
+    $raw = $subAddress.Trim()
+    # Format 1: "slideId,slideIndex,slideTitle" (e.g. "257,3,Title" or "-1,2,Slide 2")
+    $parts = $raw.Split(',')
+    if ($parts.Count -ge 2) {
+        $sid = 0
+        if ([int]::TryParse($parts[0].Trim(), [ref]$sid) -and $sid -gt 0) {
+            try {
+                $foundSlide = $entry.pres.Slides.FindBySlideID($sid)
+                if ($null -ne $foundSlide) {
+                    return [int]$foundSlide.SlideIndex
+                }
+            }
+            catch {}
+        }
+        $sidx = 0
+        if ([int]::TryParse($parts[1].Trim(), [ref]$sidx) -and $sidx -ge 1 -and $sidx -le $entry.slideCount) {
+            return $sidx
+        }
+    }
+    # Format 2: direct integer or "Slide N"
+    $directNum = 0
+    if ([int]::TryParse($raw, [ref]$directNum) -and $directNum -ge 1 -and $directNum -le $entry.slideCount) {
+        return $directNum
+    }
+    if ($raw -match '(\d+)') {
+        $mNum = [int]$Matches[1]
+        if ($mNum -ge 1 -and $mNum -le $entry.slideCount) {
+            return $mNum
+        }
+    }
+    return 0
+}
+
+function Test-SingleShapeInteractive($sh, [double]$ptX, [double]$ptY, $triggerShapeIds) {
+    if ($null -eq $sh) { return $null }
+    try {
+        if ($sh.Visible -eq 0) { return $null }
+    }
+    catch {}
+
+    # Recurse into msoGroup (Type == 6) top-to-bottom
+    $shType = 0
+    try { $shType = [int]$sh.Type } catch {}
+    if ($shType -eq 6) {
+        try {
+            $gCount = [int]$sh.GroupItems.Count
+            for ($gi = $gCount; $gi -ge 1; $gi--) {
+                $subHit = Test-SingleShapeInteractive $sh.GroupItems.Item($gi) $ptX $ptY $triggerShapeIds
+                if ($null -ne $subHit) { return $subHit }
+            }
+        }
+        catch {}
+    }
+
+    $left = 0.0; $top = 0.0; $width = 0.0; $height = 0.0
+    try {
+        $left = [double]$sh.Left
+        $top = [double]$sh.Top
+        $width = [double]$sh.Width
+        $height = [double]$sh.Height
+    }
+    catch {
+        return $null
+    }
+    if ($width -le 0 -or $height -le 0) { return $null }
+    if ($ptX -lt $left -or $ptX -gt ($left + $width) -or $ptY -lt $top -or $ptY -gt ($top + $height)) {
+        return $null
+    }
+
+    # 1. MouseClick ActionSettings(1)
+    try {
+        $act = $sh.ActionSettings.Item(1)
+        if ($null -ne $act) {
+            $actCode = [int]$act.Action
+            if ($actCode -eq 1) { return @{ hit = $true; kind = "action_next" } }
+            if ($actCode -eq 2) { return @{ hit = $true; kind = "action_prev" } }
+            if ($actCode -eq 3) { return @{ hit = $true; kind = "action_first" } }
+            if ($actCode -eq 4) { return @{ hit = $true; kind = "action_last" } }
+            if ($actCode -eq 5) { return @{ hit = $true; kind = "action_prev" } }
+            if ($actCode -eq 7) {
+                $subAddr = ""
+                $addr = ""
+                try { $subAddr = [string]$act.Hyperlink.SubAddress } catch {}
+                try { $addr = [string]$act.Hyperlink.Address } catch {}
+                if ((-not [string]::IsNullOrWhiteSpace($subAddr)) -or (-not [string]::IsNullOrWhiteSpace($addr))) {
+                    return @{ hit = $true; kind = "hyperlink"; subAddress = $subAddr; address = $addr }
+                }
+            }
+            if ($actCode -eq 8) {
+                $mName = ""
+                try { $mName = [string]$act.Run } catch {}
+                if (-not [string]::IsNullOrWhiteSpace($mName)) {
+                    return @{ hit = $true; kind = "run_macro"; macroName = $mName.Trim() }
+                }
+                return @{ hit = $true; kind = "window_click"; reason = "action_macro" }
+            }
+            if ($actCode -eq 11 -or $actCode -eq 12) {
+                return @{ hit = $true; kind = "window_click"; reason = "action_play" }
+            }
+        }
+    }
+    catch {}
+
+    # 2. Interactive trigger animation target shape
+    try {
+        $shId = [int]$sh.Id
+        if ($null -ne $triggerShapeIds -and $triggerShapeIds.ContainsKey($shId)) {
+            return @{ hit = $true; kind = "window_click"; reason = "trigger_shape" }
+        }
+    }
+    catch {}
+
+    # 3. Embedded media shape (msoMedia == 16)
+    if ($shType -eq 16) {
+        return @{ hit = $true; kind = "window_click"; reason = "media_shape" }
+    }
+
+    return $null
+}
+
+function Find-SlideInteractiveTarget($entry, $slide, [double]$ptX, [double]$ptY) {
+    if ($null -eq $slide) { return @{ hit = $false; kind = "blank" } }
+
+    $triggerShapeIds = @{}
+    try {
+        $iseqs = $slide.TimeLine.InteractiveSequences
+        if ($null -ne $iseqs -and $iseqs.Count -gt 0) {
+            for ($si = 1; $si -le $iseqs.Count; $si++) {
+                $seq = $iseqs.Item($si)
+                for ($ei = 1; $ei -le $seq.Count; $ei++) {
+                    try {
+                        $tSh = $seq.Item($ei).Timing.TriggerShape
+                        if ($null -ne $tSh) {
+                            $triggerShapeIds[[int]$tSh.Id] = $true
+                        }
+                    }
+                    catch {}
+                }
+            }
+        }
+    }
+    catch {}
+
+    # Check slide shapes top-to-bottom first
+    try {
+        for ($i = $slide.Shapes.Count; $i -ge 1; $i--) {
+            $hit = Test-SingleShapeInteractive $slide.Shapes.Item($i) $ptX $ptY $triggerShapeIds
+            if ($null -ne $hit) { return $hit }
+        }
+    }
+    catch {}
+
+    # Check inline TextRange hyperlinks on slide
+    try {
+        for ($hi = $slide.Hyperlinks.Count; $hi -ge 1; $hi--) {
+            $hl = $slide.Hyperlinks.Item($hi)
+            $owner = $null
+            try { $owner = $hl.Parent.Parent } catch {}
+            if ($null -ne $owner) {
+                $bL = $null; $bT = $null; $bW = $null; $bH = $null
+                try {
+                    $bL = [double]$owner.BoundLeft
+                    $bT = [double]$owner.BoundTop
+                    $bW = [double]$owner.BoundWidth
+                    $bH = [double]$owner.BoundHeight
+                }
+                catch {
+                    try {
+                        $bL = [double]$owner.Left
+                        $bT = [double]$owner.Top
+                        $bW = [double]$owner.Width
+                        $bH = [double]$owner.Height
+                    }
+                    catch {}
+                }
+                if ($null -ne $bL -and $bW -gt 0 -and $bH -gt 0) {
+                    if ($ptX -ge $bL -and $ptX -le ($bL + $bW) -and $ptY -ge $bT -and $ptY -le ($bT + $bH)) {
+                        return @{
+                            hit        = $true
+                            kind       = "hyperlink"
+                            subAddress = [string]$hl.SubAddress
+                            address    = [string]$hl.Address
+                        }
+                    }
+                }
+            }
+        }
+    }
+    catch {}
+
+    # Check CustomLayout & SlideMaster navigation buttons
+    try {
+        if ($null -ne $slide.CustomLayout) {
+            for ($li = $slide.CustomLayout.Shapes.Count; $li -ge 1; $li--) {
+                $hit = Test-SingleShapeInteractive $slide.CustomLayout.Shapes.Item($li) $ptX $ptY $null
+                if ($null -ne $hit) { return $hit }
+            }
+        }
+    }
+    catch {}
+    try {
+        if ($null -ne $entry.pres.SlideMaster) {
+            for ($mi = $entry.pres.SlideMaster.Shapes.Count; $mi -ge 1; $mi--) {
+                $hit = Test-SingleShapeInteractive $entry.pres.SlideMaster.Shapes.Item($mi) $ptX $ptY $null
+                if ($null -ne $hit) { return $hit }
+            }
+        }
+    }
+    catch {}
+
+    return @{ hit = $false; kind = "blank" }
+}
+
+function Send-SlideShowClientClick([IntPtr]$hwnd, [double]$normX, [double]$normY, [double]$slideW, [double]$slideH) {
+    if ($hwnd -eq [IntPtr]::Zero) { return $false }
+    $crc = New-Object PptWin32+RECT
+    [PptWin32]::GetClientRect($hwnd, [ref]$crc) | Out-Null
+    $cw = [double]($crc.Right - $crc.Left)
+    $ch = [double]($crc.Bottom - $crc.Top)
+    if ($cw -le 0 -or $ch -le 0) { return $false }
+
+    $winAspect = $cw / $ch
+    $slideAspect = if ($slideH -gt 0) { $slideW / $slideH } else { 16.0 / 9.0 }
+    $renderW = $cw
+    $renderH = $ch
+    $offX = 0.0
+    $offY = 0.0
+    if ($slideAspect -gt $winAspect) {
+        $renderH = $cw / $slideAspect
+        $offY = ($ch - $renderH) / 2.0
+    }
+    elseif ($slideAspect -lt $winAspect) {
+        $renderW = $ch * $slideAspect
+        $offX = ($cw - $renderW) / 2.0
+    }
+
+    $px = [int][Math]::Round($offX + ($normX * $renderW))
+    $py = [int][Math]::Round($offY + ($normY * $renderH))
+    $pt = New-Object PptWin32+POINT
+    $pt.X = $px
+    $pt.Y = $py
+
+    $targetHwnd = [PptWin32]::ChildWindowFromPointEx($hwnd, $pt, 0)
+    if ($targetHwnd -eq [IntPtr]::Zero) { $targetHwnd = $hwnd }
+
+    $lParam = [IntPtr]((($py -band 0xFFFF) -shl 16) -bor ($px -band 0xFFFF))
+    [PptWin32]::PostMessage($targetHwnd, 0x0201, [IntPtr]1, $lParam) | Out-Null
+    Start-Sleep -Milliseconds 25
+    [PptWin32]::PostMessage($targetHwnd, 0x0202, [IntPtr]0, $lParam) | Out-Null
+    return $true
+}
+
 $scrInfo = Get-TargetScreen
 Send-Response @{
     type   = "READY"
     screen = @{
-        deviceName = $scrInfo.DeviceName
-        primary    = $scrInfo.Primary
-        x          = $scrInfo.Bounds.X
-        y          = $scrInfo.Bounds.Y
-        width      = $scrInfo.Bounds.Width
-        height     = $scrInfo.Bounds.Height
+        deviceName   = $scrInfo.DeviceName
+        primary      = [bool]$scrInfo.Primary
+        isPipStage   = [bool]$scrInfo.IsPipStage
+        pipVisible   = [bool]$script:pipVisible
+        x            = [int]$scrInfo.Bounds.X
+        y            = [int]$scrInfo.Bounds.Y
+        width        = [int]$scrInfo.Bounds.Width
+        height       = [int]$scrInfo.Bounds.Height
+        workX        = [int]$scrInfo.WorkArea.X
+        workY        = [int]$scrInfo.WorkArea.Y
+        workWidth    = [int]$scrInfo.WorkArea.Width
+        workHeight   = [int]$scrInfo.WorkArea.Height
+        fullBounds   = @{
+            x      = [int]$scrInfo.FullBounds.X
+            y      = [int]$scrInfo.FullBounds.Y
+            width  = [int]$scrInfo.FullBounds.Width
+            height = [int]$scrInfo.FullBounds.Height
+        }
+        monitorCount = [int]$scrInfo.MonitorCount
     }
 }
 
@@ -645,7 +1392,33 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
                     $script:slots.pvw = if ([string]::IsNullOrEmpty($p.pvwDeckId)) { $null } else { $p.pvwDeckId }
                 }
                 if ($p.stageMode) { $script:stageMode = $p.stageMode }
+                if ($p.pgmSlide -and $script:slots.pgm -and $script:openDecks.ContainsKey($script:slots.pgm)) {
+                    $pe = $script:openDecks[$script:slots.pgm]
+                    $targetPgmSlide = [Math]::Max(1, [Math]::Min([int]$pe.slideCount, [int]$p.pgmSlide))
+                    $pe.savedSlide = $targetPgmSlide
+                }
+                if ($p.pvwSlide -and $script:slots.pvw -and $script:openDecks.ContainsKey($script:slots.pvw)) {
+                    $ve = $script:openDecks[$script:slots.pvw]
+                    $targetPvwSlide = [Math]::Max(1, [Math]::Min([int]$ve.slideCount, [int]$p.pvwSlide))
+                    $ve.savedSlide = $targetPvwSlide
+                }
                 Sync-WindowZOrder
+                if ($script:stageMode -eq "ppt" -and $p.pgmSlide -and $script:slots.pgm -and $script:openDecks.ContainsKey($script:slots.pgm)) {
+                    $pe2 = $script:openDecks[$script:slots.pgm]
+                    if ($null -ne $pe2.ssw) {
+                        $curPgmPos = 1
+                        try { $curPgmPos = [int]$pe2.ssw.View.CurrentShowPosition } catch {}
+                        if ($curPgmPos -ne [int]$pe2.savedSlide) {
+                            try {
+                                $pe2.ssw.View.GotoSlide([int]$pe2.savedSlide, -1)
+                            }
+                            catch {
+                                try { $pe2.ssw.View.GotoSlide([int]$pe2.savedSlide) } catch {}
+                            }
+                            Sync-WindowZOrder
+                        }
+                    }
+                }
                 Start-Sleep -Milliseconds 150
                 $pgmRt = (Get-SlotRuntime $script:slots.pgm "pgm")
                 $pvwRt = (Get-SlotRuntime $script:slots.pvw "pvw")
@@ -667,54 +1440,253 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
                 $dId = $script:slots[$slotName]
                 if ($null -ne $dId -and $script:openDecks.ContainsKey($dId)) {
                     $entry = $script:openDecks[$dId]
-                    $ssw = Ensure-SlideShowWindow $entry
-                    if ($slotName -eq "pgm") {
-                        $script:stageMode = "ppt"
+                    $null = Ensure-DeckPresAlive $entry
+                    $isOffScreenMacroPvw = ($slotName -eq "pvw" -and ($script:stageMode -ne "ppt" -or [bool](Get-TargetScreen).Primary) -and $entry.macroActive -eq $true -and $null -ne $entry.ssw)
+                    if ($slotName -eq "pvw" -and $script:stageMode -ne "ppt" -and (-not $isOffScreenMacroPvw)) {
+                        Close-SlideShowWindow $entry
+                        $curSaved = if ($entry.savedSlide -ge 1 -and $entry.savedSlide -le $entry.slideCount) { [int]$entry.savedSlide } else { 1 }
+                        $dir = $p.direction
+                        if ($dir -eq "next" -and $curSaved -lt $entry.slideCount) {
+                            $entry.savedSlide = $curSaved + 1
+                        }
+                        elseif ($dir -eq "prev" -and $curSaved -gt 1) {
+                            $entry.savedSlide = $curSaved - 1
+                        }
+                        elseif ($dir -eq "goto" -and $p.slide) {
+                            $entry.savedSlide = [Math]::Max(1, [Math]::Min([int]$entry.slideCount, [int]$p.slide))
+                        }
+                        Sync-WindowZOrder
                     }
-                    Sync-WindowZOrder
-                    $oldPos = 1
-                    $oldClick = 0
-                    $maxClick = 0
-                    try { $oldPos = [int]$ssw.View.CurrentShowPosition } catch {}
-                    try { $oldClick = [int]$ssw.View.GetClickIndex() } catch {}
-                    try { $maxClick = [int]$ssw.View.GetClickCount() } catch {}
+                    else {
+                        $ssw = if ($isOffScreenMacroPvw) { Ensure-OffScreenSlideShowWindow $entry } else { Ensure-SlideShowWindow $entry ($slotName -eq "pvw") }
+                        if ($slotName -eq "pgm") {
+                            $script:stageMode = "ppt"
+                        }
+                        if (-not $isOffScreenMacroPvw) {
+                            Sync-WindowZOrder
+                        }
+                        $oldPos = 1
+                        $oldClick = 0
+                        $maxClick = 0
+                        try { $oldPos = [int]$ssw.View.CurrentShowPosition } catch {}
+                        try { $oldClick = [int]$ssw.View.GetClickIndex() } catch {}
+                        try { $maxClick = [int]$ssw.View.GetClickCount() } catch {}
 
-                    $dir = $p.direction
-                    if ($dir -eq "next") {
-                        if ($oldClick -lt $maxClick) {
-                            $ssw.View.Next()
-                        } elseif ($oldPos -lt $entry.slideCount) {
-                            try {
-                                $ssw.View.GotoSlide($oldPos + 1, -1)
-                            } catch {
-                                $ssw.View.GotoSlide($oldPos + 1)
+                        $dir = $p.direction
+                        if ($dir -eq "next") {
+                            if ($oldClick -lt $maxClick) {
+                                $ssw.View.Next()
+                            }
+                            elseif ($oldPos -lt $entry.slideCount) {
+                                try {
+                                    $ssw.View.GotoSlide($oldPos + 1, -1)
+                                }
+                                catch {
+                                    $ssw.View.GotoSlide($oldPos + 1)
+                                }
                             }
                         }
-                    } elseif ($dir -eq "prev") {
-                        if ($oldClick -gt 0) {
-                            $ssw.View.Previous()
-                        } elseif ($oldPos -gt 1) {
-                            try {
-                                $ssw.View.GotoSlide($oldPos - 1, -1)
-                            } catch {
-                                $ssw.View.GotoSlide($oldPos - 1)
+                        elseif ($dir -eq "prev") {
+                            if ($oldClick -gt 0) {
+                                $ssw.View.Previous()
+                            }
+                            elseif ($oldPos -gt 1) {
+                                try {
+                                    $ssw.View.GotoSlide($oldPos - 1, -1)
+                                }
+                                catch {
+                                    $ssw.View.GotoSlide($oldPos - 1)
+                                }
                             }
                         }
-                    } elseif ($dir -eq "goto" -and $p.slide) {
-                        try {
-                            $ssw.View.GotoSlide([int]$p.slide, -1)
-                        } catch {
-                            $ssw.View.GotoSlide([int]$p.slide)
+                        elseif ($dir -eq "goto" -and $p.slide) {
+                            try {
+                                $ssw.View.GotoSlide([int]$p.slide, -1)
+                            }
+                            catch {
+                                $ssw.View.GotoSlide([int]$p.slide)
+                            }
                         }
-                    }
 
-                    Start-Sleep -Milliseconds 260
+                        if ($entry.macroActive -eq $true) {
+                            try {
+                                $app = Ensure-PptApp
+                                $presName = [string]$entry.pres.Name
+                                [System.__ComObject].InvokeMember(
+                                    "Run",
+                                    [System.Reflection.BindingFlags]::InvokeMethod,
+                                    $null,
+                                    $app,
+                                    @([string]"$presName!Module1.TimerCallback")
+                                ) | Out-Null
+                            }
+                            catch {}
+                        }
+                        if ($isOffScreenMacroPvw) {
+                            Park-SlideShowOffScreen $entry
+                        }
+                        else {
+                            Sync-WindowZOrder
+                        }
+                        Start-Sleep -Milliseconds 260
+                    }
                 }
                 $rt = (Get-SlotRuntime $dId $slotName)
                 Restore-ControllerFocus
                 Send-Response @{
                     id      = $reqId
                     ok      = $true
+                    slot    = $slotName
+                    runtime = $rt
+                }
+            }
+            "CLICK_SLOT" {
+                Save-ControllerFocus
+                $slotName = if ($p.slot -eq "pvw") { "pvw" } else { "pgm" }
+                if ($p.deckId) { $script:slots[$slotName] = $p.deckId }
+                $dId = $script:slots[$slotName]
+                $nx = [Math]::Max(0.0, [Math]::Min(1.0, [double]$p.normX))
+                $ny = [Math]::Max(0.0, [Math]::Min(1.0, [double]$p.normY))
+                $hitResult = @{ hit = $false; kind = "blank"; targetSlide = 0; macroName = "" }
+
+                if ($null -ne $dId -and $script:openDecks.ContainsKey($dId)) {
+                    $entry = $script:openDecks[$dId]
+                    $null = Ensure-DeckPresAlive $entry
+                    $isSinglePrimaryScreen = [bool](Get-TargetScreen).Primary
+                    $isHeadlessPvw = ($slotName -eq "pvw" -and ($script:stageMode -ne "ppt" -or $isSinglePrimaryScreen))
+                    $ssw = $null
+                    $curPos = 1
+                    if ($isHeadlessPvw) {
+                        if ($entry.macroActive -eq $true -and $null -ne $entry.ssw) {
+                            Park-SlideShowOffScreen $entry
+                        }
+                        elseif ($script:stageMode -ne "ppt") {
+                            Close-SlideShowWindow $entry
+                        }
+                        if ($p.currentSlide -and [int]$p.currentSlide -ge 1 -and [int]$p.currentSlide -le $entry.slideCount) {
+                            $curPos = [int]$p.currentSlide
+                        }
+                        elseif ($entry.savedSlide -ge 1 -and $entry.savedSlide -le $entry.slideCount) {
+                            $curPos = [int]$entry.savedSlide
+                        }
+                    }
+                    else {
+                        $ssw = Ensure-SlideShowWindow $entry ($slotName -eq "pvw")
+                        if ($slotName -eq "pgm") {
+                            $script:stageMode = "ppt"
+                        }
+                        Sync-WindowZOrder
+                        try { $curPos = [int]$ssw.View.CurrentShowPosition } catch {}
+                        if ($p.currentSlide -and [int]$p.currentSlide -ge 1 -and [int]$p.currentSlide -le $entry.slideCount) {
+                            $reqSlide = [int]$p.currentSlide
+                            if ($null -ne $ssw -and $curPos -ne $reqSlide) {
+                                $entry.savedSlide = $reqSlide
+                                try { $ssw.View.GotoSlide($reqSlide, -1) } catch { try { $ssw.View.GotoSlide($reqSlide) } catch {} }
+                                $curPos = $reqSlide
+                                Sync-WindowZOrder
+                            }
+                        }
+                    }
+
+                    $slideW = 960.0
+                    $slideH = 540.0
+                    try {
+                        $slideW = [double]$entry.pres.PageSetup.SlideWidth
+                        $slideH = [double]$entry.pres.PageSetup.SlideHeight
+                    }
+                    catch {}
+
+                    $ptX = $nx * $slideW
+                    $ptY = $ny * $slideH
+                    $slideObj = $null
+                    if ($curPos -ge 1 -and $curPos -le $entry.slideCount) {
+                        try { $slideObj = $entry.pres.Slides.Item($curPos) } catch {}
+                    }
+
+                    # Policy A2: Only trigger interactive shapes/hyperlinks/triggers/macros; ignore blank background!
+                    $hitInfo = Find-SlideInteractiveTarget $entry $slideObj $ptX $ptY
+                    if ($hitInfo.hit) {
+                        $kind = [string]$hitInfo.kind
+                        $jumpedSlide = 0
+                        if ($kind -eq "action_next" -and $curPos -lt $entry.slideCount) {
+                            $jumpedSlide = $curPos + 1
+                        }
+                        elseif ($kind -eq "action_prev" -and $curPos -gt 1) {
+                            $jumpedSlide = $curPos - 1
+                        }
+                        elseif ($kind -eq "action_first") {
+                            $jumpedSlide = 1
+                        }
+                        elseif ($kind -eq "action_last") {
+                            $jumpedSlide = [int]$entry.slideCount
+                        }
+                        elseif ($kind -eq "hyperlink") {
+                            $resolvedIdx = Resolve-HyperlinkSlideIndex $entry ([string]$hitInfo.subAddress)
+                            if ($resolvedIdx -ge 1 -and $resolvedIdx -le $entry.slideCount) {
+                                $jumpedSlide = $resolvedIdx
+                            }
+                            elseif (-not [string]::IsNullOrWhiteSpace($hitInfo.address) -and $hitInfo.address -match '^https?://') {
+                                if ($slotName -eq "pgm") {
+                                    try { Start-Process $hitInfo.address | Out-Null } catch {}
+                                }
+                                $hitResult = @{ hit = $true; kind = "external_url"; url = [string]$hitInfo.address; targetSlide = $curPos; macroName = "" }
+                            }
+                        }
+
+                        if ($jumpedSlide -ge 1) {
+                            $entry.savedSlide = $jumpedSlide
+                            if (-not $isHeadlessPvw -and $null -ne $ssw) {
+                                try {
+                                    $ssw.View.GotoSlide($jumpedSlide, -1)
+                                }
+                                catch {
+                                    try { $ssw.View.GotoSlide($jumpedSlide) } catch {}
+                                }
+                                try { $ssw.View.PointerType = 0 } catch {}
+                                Sync-WindowZOrder
+                                Start-Sleep -Milliseconds 220
+                            }
+                            elseif ($isHeadlessPvw -and $entry.macroActive -eq $true -and $null -ne $entry.ssw) {
+                                try { $entry.ssw.View.GotoSlide($jumpedSlide, -1) } catch { try { $entry.ssw.View.GotoSlide($jumpedSlide) } catch {} }
+                                Park-SlideShowOffScreen $entry
+                            }
+                            $hitResult = @{ hit = $true; kind = $kind; targetSlide = $jumpedSlide; macroName = "" }
+                        }
+                        elseif ($kind -eq "run_macro") {
+                            $mName = [string]$hitInfo.macroName
+                            $macroOk = Invoke-DeckMacro $entry $mName $curPos $isHeadlessPvw
+                            $hitResult = @{ hit = [bool]$macroOk; kind = "run_macro"; macroName = $mName; targetSlide = $curPos }
+                        }
+                        elseif ($kind -eq "window_click" -and -not $isHeadlessPvw) {
+                            Send-SlideShowClientClick $entry.hwnd $nx $ny $slideW $slideH | Out-Null
+                            try { $ssw.View.PointerType = 0 } catch {}
+                            Sync-WindowZOrder
+                            Start-Sleep -Milliseconds 260
+                            $hitResult = @{ hit = $true; kind = $kind; reason = [string]$hitInfo.reason; targetSlide = $curPos; macroName = "" }
+                        }
+                    }
+                }
+
+                $rt = if ($hitResult.hit) { (Get-SlotRuntime $dId $slotName) } else { $null }
+                Restore-ControllerFocus
+                Send-Response @{
+                    id          = $reqId
+                    ok          = $true
+                    slot        = $slotName
+                    hit         = [bool]$hitResult.hit
+                    kind        = [string]$hitResult.kind
+                    macroName   = [string]$hitResult.macroName
+                    targetSlide = [int]$hitResult.targetSlide
+                    runtime     = $rt
+                }
+            }
+            "CAPTURE_SLOT_LIVE" {
+                $slotName = if ($p.slot -eq "pvw") { "pvw" } else { "pgm" }
+                $dId = if ($p.deckId) { $p.deckId } else { $script:slots[$slotName] }
+                $rt = (Get-SlotRuntime $dId $slotName)
+                Send-Response @{
+                    id      = $reqId
+                    ok      = ($null -ne $rt)
                     slot    = $slotName
                     runtime = $rt
                 }
@@ -726,6 +1698,9 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
                 $script:slots.pgm = $oldPvw
                 $script:slots.pvw = $oldPgm
                 $script:stageMode = "ppt"
+                if ($script:slots.pgm -and $script:openDecks.ContainsKey($script:slots.pgm)) {
+                    try { $script:openDecks[$script:slots.pgm].ssw.View.State = 1 } catch {}
+                }
                 Sync-WindowZOrder
                 Start-Sleep -Milliseconds 150
                 $pgmRt = (Get-SlotRuntime $script:slots.pgm "pgm")
@@ -740,14 +1715,16 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
             }
             "SET_STAGE_MODE" {
                 $script:stageMode = $p.mode
+                Sync-WindowZOrder
+                $pgmHwndVal = 0
                 if ($p.mode -eq "black" -and $script:slots.pgm -and $script:openDecks.ContainsKey($script:slots.pgm)) {
                     try { $script:openDecks[$script:slots.pgm].ssw.View.State = 3 } catch {}
                 }
                 elseif ($p.mode -eq "ppt" -and $script:slots.pgm -and $script:openDecks.ContainsKey($script:slots.pgm)) {
                     try { $script:openDecks[$script:slots.pgm].ssw.View.State = 1 } catch {}
+                    try { $pgmHwndVal = $script:openDecks[$script:slots.pgm].hwnd.ToInt64() } catch {}
                 }
-                Sync-WindowZOrder
-                Send-Response @{ id = $reqId; ok = $true; mode = $script:stageMode }
+                Send-Response @{ id = $reqId; ok = $true; mode = $script:stageMode; pgmHwnd = $pgmHwndVal }
             }
             "CAPTURE_STAGE" {
                 $outPath = $p.outputPath
@@ -777,7 +1754,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
                 $items = @()
                 if ($null -ne $dId -and $script:openDecks.ContainsKey($dId)) {
                     $entry = $script:openDecks[$dId]
-                    if ($sNum -ge 1 -and $sNum -le $entry.slideCount) {
+                    if ((Ensure-DeckPresAlive $entry) -and $sNum -ge 1 -and $sNum -le $entry.slideCount) {
                         $sl = $entry.pres.Slides.Item($sNum)
                         for ($si = 1; $si -le $sl.Shapes.Count; $si++) {
                             try {
@@ -786,7 +1763,8 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
                                     $txt = $sh.TextFrame.TextRange.Text
                                     $items += @{ shapeIndex = $si; text = $txt }
                                 }
-                            } catch {}
+                            }
+                            catch {}
                         }
                     }
                 }
@@ -801,21 +1779,23 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
                 $updated = $false
                 if ($null -ne $dId -and $script:openDecks.ContainsKey($dId)) {
                     $entry = $script:openDecks[$dId]
-                    if ($sNum -ge 1 -and $sNum -le $entry.slideCount) {
+                    if ((Ensure-DeckPresAlive $entry) -and $sNum -ge 1 -and $sNum -le $entry.slideCount) {
                         $sl = $entry.pres.Slides.Item($sNum)
                         $targetShape = $null
                         if ($shIdx -ge 1 -and $shIdx -le $sl.Shapes.Count) {
                             try {
                                 $cand = $sl.Shapes.Item($shIdx)
                                 if ($cand.HasTextFrame -eq -1) { $targetShape = $cand }
-                            } catch {}
+                            }
+                            catch {}
                         }
                         if ($null -eq $targetShape) {
                             for ($si = 1; $si -le $sl.Shapes.Count; $si++) {
                                 try {
                                     $cand = $sl.Shapes.Item($si)
                                     if ($cand.HasTextFrame -eq -1) { $targetShape = $cand; break }
-                                } catch {}
+                                }
+                                catch {}
                             }
                         }
                         if ($null -ne $targetShape) {
@@ -834,7 +1814,8 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
                                     if ($curPos -eq $sNum) {
                                         $entry.ssw.View.GotoSlide($sNum)
                                     }
-                                } catch {}
+                                }
+                                catch {}
                             }
                             $updated = $true
                         }
@@ -850,6 +1831,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
                 try { $app.Visible = -1 } catch {}
                 if ($null -ne $dId -and $script:openDecks.ContainsKey($dId)) {
                     $entry = $script:openDecks[$dId]
+                    $null = Ensure-DeckPresAlive $entry
                     try {
                         if ($entry.pres.Windows.Count -eq 0) {
                             $entry.pres.NewWindow() | Out-Null
@@ -859,11 +1841,75 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
                         if ($sNum -ge 1 -and $sNum -le $entry.slideCount) {
                             $win.View.GotoSlide($sNum)
                         }
-                    } catch {}
-                } elseif (-not [string]::IsNullOrEmpty($filePath) -and (Test-Path $filePath)) {
+                    }
+                    catch {}
+                }
+                elseif (-not [string]::IsNullOrEmpty($filePath) -and (Test-Path $filePath)) {
                     try { $app.Presentations.Open($filePath, 0, 0, -1) | Out-Null } catch {}
                 }
                 Send-Response @{ id = $reqId; ok = $true; deckId = $dId; slide = $sNum }
+            }
+            "EXPORT_ALPHA_SLIDES" {
+                $dId = [string]$p.deckId
+                $filePath = [string]$p.filePath
+                $previewsDir = if ($p.previewsDir) { [string]$p.previewsDir } else { [string]$script:globalPreviewsDir }
+                if ([string]::IsNullOrEmpty($dId) -or [string]::IsNullOrEmpty($filePath) -or -not (Test-Path $filePath)) {
+                    Send-Response @{ id = $reqId; ok = $false; error = "Deck file not found" }
+                    continue
+                }
+                $entry = Ensure-DeckLoaded $dId $filePath $previewsDir
+                $pres = $entry.pres
+                $deckPrevDir = Join-Path $previewsDir $dId
+                if (-not (Test-Path $deckPrevDir)) { New-Item -ItemType Directory -Force -Path $deckPrevDir | Out-Null }
+                $sw = 960.0
+                $sh = 540.0
+                try {
+                    $sw = [double]$pres.PageSetup.SlideWidth
+                    $sh = [double]$pres.PageSetup.SlideHeight
+                } catch {}
+                $exportedAlpha = 0
+                for ($i = 1; $i -le $entry.slideCount; $i++) {
+                    $alphaPath = Join-Path $deckPrevDir ("slide-" + $i + "-alpha.png")
+                    if (Test-Path $alphaPath) {
+                        $exportedAlpha++
+                        continue
+                    }
+                    $sl = $pres.Slides.Item($i)
+                    $done = $false
+                    if ($sl.Shapes.Count -gt 0) {
+                        $anchor = $null
+                        try {
+                            $anchor = $sl.Shapes.AddShape(1, 0, 0, $sw, $sh)
+                            $anchor.Line.Visible = 0
+                            $anchor.Fill.Visible = -1
+                            $anchor.Fill.ForeColor.RGB = 0xFFFFFF
+                            $anchor.Fill.Transparency = 0.996
+                            $sl.Shapes.Range().Export($alphaPath, 2)
+                            if (Test-Path $alphaPath) { $done = $true }
+                        }
+                        catch {}
+                        finally {
+                            if ($null -ne $anchor) {
+                                try { $anchor.Delete() } catch {}
+                            }
+                            try { $pres.Saved = -1 } catch {}
+                        }
+                        if (-not $done) {
+                            try {
+                                $sl.Shapes.Range().Export($alphaPath, 2)
+                                if (Test-Path $alphaPath) { $done = $true }
+                            } catch {}
+                        }
+                    }
+                    if (-not $done) {
+                        try {
+                            $sl.Export($alphaPath, "PNG", 1920, 1080)
+                            if (Test-Path $alphaPath) { $done = $true }
+                        } catch {}
+                    }
+                    if ($done) { $exportedAlpha++ }
+                }
+                Send-Response @{ id = $reqId; ok = $true; deckId = $dId; slideCount = $entry.slideCount; exportedAlpha = $exportedAlpha }
             }
             "RELOAD_DECK" {
                 $dId = $p.deckId
@@ -871,6 +1917,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
                 $previewsDir = if ($p.previewsDir) { $p.previewsDir } else { $script:globalPreviewsDir }
                 if ($null -ne $dId -and $script:openDecks.ContainsKey($dId)) {
                     $oldE = $script:openDecks[$dId]
+                    Stop-DeckMacros $oldE
                     try { if ($null -ne $oldE.ssw) { $oldE.ssw.View.Exit() } } catch {}
                     try { if ($null -ne $oldE.pres) { $oldE.pres.Save(); $oldE.pres.Close() } } catch {}
                     $script:openDecks.Remove($dId)
@@ -896,9 +1943,118 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
                 Sync-WindowZOrder
                 Send-Response @{ id = $reqId; ok = ($null -ne $metaInfo); deckId = $dId; meta = $metaInfo }
             }
+            "REFRESH_SCREEN" {
+                Save-ControllerFocus
+                $scr = Get-TargetScreen
+                $b = $scr.Bounds
+                $isSinglePrimary = [bool]$scr.Primary
+                if ($isSinglePrimary) {
+                    [PptWin32]::HideAmrtfWindow()
+                    [PptWin32]::RelocateStageDisplay($b.X, $b.Y, $b.Width, $b.Height, (-not $script:pipVisible), $true)
+                    Sync-WindowZOrder
+                }
+                else {
+                    [PptWin32]::RelocateStageDisplay($b.X, $b.Y, $b.Width, $b.Height, $false, $false)
+                    Sync-WindowZOrder
+                }
+                Restore-ControllerFocus
+                Send-Response @{
+                    id     = $reqId
+                    ok     = $true
+                    screen = @{
+                        deviceName   = $scr.DeviceName
+                        primary      = [bool]$scr.Primary
+                        isPipStage   = [bool]$scr.IsPipStage
+                        pipVisible   = [bool]$script:pipVisible
+                        x            = [int]$b.X
+                        y            = [int]$b.Y
+                        width        = [int]$b.Width
+                        height       = [int]$b.Height
+                        workX        = [int]$scr.WorkArea.X
+                        workY        = [int]$scr.WorkArea.Y
+                        workWidth    = [int]$scr.WorkArea.Width
+                        workHeight   = [int]$scr.WorkArea.Height
+                        fullBounds   = @{
+                            x      = [int]$scr.FullBounds.X
+                            y      = [int]$scr.FullBounds.Y
+                            width  = [int]$scr.FullBounds.Width
+                            height = [int]$scr.FullBounds.Height
+                        }
+                        monitorCount = [int]$scr.MonitorCount
+                    }
+                }
+            }
+            "SET_PIP_VISIBILITY" {
+                Save-ControllerFocus
+                $script:pipVisible = [bool]$p.visible
+                $scr = Get-TargetScreen
+                $b = $scr.Bounds
+                if ($scr.IsPipStage) {
+                    [PptWin32]::RelocateStageDisplay($b.X, $b.Y, $b.Width, $b.Height, (-not $script:pipVisible), $true)
+                }
+                Sync-WindowZOrder
+                Restore-ControllerFocus
+                Send-Response @{
+                    id         = $reqId
+                    ok         = $true
+                    pipVisible = [bool]$script:pipVisible
+                    screen     = @{
+                        deviceName   = $scr.DeviceName
+                        primary      = [bool]$scr.Primary
+                        isPipStage   = [bool]$scr.IsPipStage
+                        pipVisible   = [bool]$script:pipVisible
+                        x            = [int]$b.X
+                        y            = [int]$b.Y
+                        width        = [int]$b.Width
+                        height       = [int]$b.Height
+                        workX        = [int]$scr.WorkArea.X
+                        workY        = [int]$scr.WorkArea.Y
+                        workWidth    = [int]$scr.WorkArea.Width
+                        workHeight   = [int]$scr.WorkArea.Height
+                        fullBounds   = @{
+                            x      = [int]$scr.FullBounds.X
+                            y      = [int]$scr.FullBounds.Y
+                            width  = [int]$scr.FullBounds.Width
+                            height = [int]$scr.FullBounds.Height
+                        }
+                        monitorCount = [int]$scr.MonitorCount
+                    }
+                }
+            }
+            "PROBE_TOPOLOGY" {
+                $scr = Get-TargetScreen
+                $b = $scr.Bounds
+                Send-Response @{
+                    id           = $reqId
+                    ok           = $true
+                    monitorCount = [int]$scr.MonitorCount
+                    screen       = @{
+                        deviceName   = $scr.DeviceName
+                        primary      = [bool]$scr.Primary
+                        isPipStage   = [bool]$scr.IsPipStage
+                        pipVisible   = [bool]$script:pipVisible
+                        x            = [int]$b.X
+                        y            = [int]$b.Y
+                        width        = [int]$b.Width
+                        height       = [int]$b.Height
+                        workX        = [int]$scr.WorkArea.X
+                        workY        = [int]$scr.WorkArea.Y
+                        workWidth    = [int]$scr.WorkArea.Width
+                        workHeight   = [int]$scr.WorkArea.Height
+                        fullBounds   = @{
+                            x      = [int]$scr.FullBounds.X
+                            y      = [int]$scr.FullBounds.Y
+                            width  = [int]$scr.FullBounds.Width
+                            height = [int]$scr.FullBounds.Height
+                        }
+                        monitorCount = [int]$scr.MonitorCount
+                    }
+                }
+            }
             "SHUTDOWN" {
                 foreach ($k in $script:openDecks.Keys) {
                     $e = $script:openDecks[$k]
+                    Stop-DeckMacros $e
                     try { if ($null -ne $e.ssw) { $e.ssw.View.Exit() } } catch {}
                     # 長官指令：退出時將簡報放映設定恢復為使用簡報者模式 (msoTrue = -1)
                     try {
@@ -907,7 +2063,8 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
                             $e.pres.Saved = -1
                             $e.pres.Close()
                         }
-                    } catch {}
+                    }
+                    catch {}
                 }
                 # 長官指令：全域註冊表恢復，將 Office 各版本之「使用簡報者檢視畫面 (UseMonMgr)」寫回 1 (啟用)
                 try {
@@ -918,12 +2075,14 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
                             Set-ItemProperty -Path $optPath -Name "ShowPresenterView" -Value 1 -Type DWord -ErrorAction SilentlyContinue
                         }
                     }
-                } catch {}
+                }
+                catch {}
                 try {
                     if ($null -ne $script:pptApp -and $script:pptApp.Presentations.Count -eq 0) {
                         $script:pptApp.Quit()
                     }
-                } catch {}
+                }
+                catch {}
                 Send-Response @{ id = $reqId; ok = $true }
                 break
             }

@@ -108,8 +108,12 @@ class CdpSession {
 test('[Live-Reality-E2E] 真機 PowerPoint COM 雙簡報無縫切換 + 頁內動畫 + /stage 影片起播 + 雙螢幕截圖閉環', async () => {
   const e2eSlidesDir = path.join(os.tmpdir(), `ppt-e2e-slides-${Date.now()}`);
   const e2eVideosDir = path.join(os.tmpdir(), `ppt-e2e-videos-${Date.now()}`);
+  const e2ePreviewsDir = path.join(os.tmpdir(), `ppt-e2e-previews-${Date.now()}`);
+  const e2eLibraryDir = path.join(os.tmpdir(), `ppt-e2e-library-${Date.now()}`);
   fs.mkdirSync(e2eSlidesDir, { recursive: true });
   fs.mkdirSync(e2eVideosDir, { recursive: true });
+  fs.mkdirSync(e2ePreviewsDir, { recursive: true });
+  fs.mkdirSync(e2eLibraryDir, { recursive: true });
   const fixtureSlidesDir = path.join(projectRoot, 'test', 'fixtures', 'slides');
   const srcSlidesDir = fs.existsSync(fixtureSlidesDir) ? fixtureSlidesDir : path.join(projectRoot, 'assets', 'slides');
   for (const f of ['01_主講簡報_廣海明月導論.pptx', '02_互動提問與公告簡報.pptx']) {
@@ -124,7 +128,14 @@ test('[Live-Reality-E2E] 真機 PowerPoint COM 雙簡報無縫切換 + 頁內動
       fs.copyFileSync(path.join(srcVideosDir, f), path.join(e2eVideosDir, f));
     }
   }
-  const appServer = await createPptStageServer({ port: 0, mockPpt: false, slidesDir: e2eSlidesDir, videosDir: e2eVideosDir });
+  const appServer = await createPptStageServer({
+    port: 0,
+    mockPpt: false,
+    slidesDir: e2eSlidesDir,
+    videosDir: e2eVideosDir,
+    previewsDir: e2ePreviewsDir,
+    libraryDir: e2eLibraryDir
+  });
   const baseUrl = `http://127.0.0.1:${appServer.port}`;
   const debugPort = 19400 + Math.floor(Math.random() * 400);
   const userDataDir = path.join(os.tmpdir(), `ppt-stage-cdp-${Date.now()}`);
@@ -224,11 +235,19 @@ test('[Live-Reality-E2E] 真機 PowerPoint COM 雙簡報無縫切換 + 頁內動
     }, 25000);
     assert.equal(imagesLoaded, true, '手動將簡報送入 PGM/PVW 後，主控台 4 張投影片預覽縮圖必須全部真實載入 (naturalWidth > 0)');
 
-    // 2. 驗證實體視窗幾何與 Material LIFF 風格計算樣式
+    // 2. 驗證實體視窗幾何、Warm Bauhaus 溫潤淺色極簡黑白灰色票與廣播標準「左綠 PVW ⇄ 中 CUT ⇄ 右紅 PGM」方位
     const geomAndStyle = await deskCdp.eval(`(() => {
       const bodyBg = getComputedStyle(document.body).backgroundColor;
       const cardStyle = getComputedStyle(document.querySelector('.card'));
       const btnStyle = getComputedStyle(document.getElementById('btnPgmNext'));
+      const pvwEl = document.getElementById('pvwCard');
+      const cutEl = document.getElementById('btnCutSwap');
+      const pgmEl = document.getElementById('pgmCard');
+      const transportEl = document.getElementById('masterTransportBar');
+      const pvwRect = pvwEl.getBoundingClientRect();
+      const cutRect = cutEl.getBoundingClientRect();
+      const pgmRect = pgmEl.getBoundingClientRect();
+      const transportRect = transportEl.getBoundingClientRect();
       return {
         outerWidth: window.outerWidth,
         outerHeight: window.outerHeight,
@@ -237,7 +256,15 @@ test('[Live-Reality-E2E] 真機 PowerPoint COM 雙簡報無縫切換 + 頁內動
         bodyBg,
         cardBg: cardStyle.backgroundColor,
         cardRadius: cardStyle.borderRadius,
-        btnBg: btnStyle.backgroundColor
+        btnBg: btnStyle.backgroundColor,
+        pvwBorder: getComputedStyle(pvwEl).borderTopColor,
+        pgmBorder: getComputedStyle(pgmEl).borderTopColor,
+        pvwLeft: pvwRect.left,
+        cutLeft: cutRect.left,
+        pgmLeft: pgmRect.left,
+        pgmBottom: pgmRect.bottom,
+        transportTop: transportRect.top,
+        transportWidth: transportRect.width
       };
     })()`);
     assert.ok(geomAndStyle.outerWidth > 0 && geomAndStyle.outerHeight > 0);
@@ -245,13 +272,28 @@ test('[Live-Reality-E2E] 真機 PowerPoint COM 雙簡報無縫切換 + 頁內動
       geomAndStyle.scrollWidth <= geomAndStyle.clientWidth,
       `主控台嚴禁出現水平溢位捲軸 (scrollWidth=${geomAndStyle.scrollWidth}, clientWidth=${geomAndStyle.clientWidth})`
     );
-    assert.equal(geomAndStyle.bodyBg, 'rgb(248, 250, 252)');
+    assert.equal(geomAndStyle.bodyBg, 'rgb(244, 244, 240)', '主背景須為溫潤暖石灰 #F4F4F0');
     assert.equal(geomAndStyle.cardBg, 'rgb(255, 255, 255)');
     assert.equal(geomAndStyle.cardRadius, '16px');
-    assert.equal(geomAndStyle.btnBg, 'rgb(14, 165, 233)');
+    assert.equal(geomAndStyle.btnBg, 'rgb(24, 24, 27)', '主操作鍵須為炭黑立體鍵帽 #18181B，消滅天青藍糖果色');
+    assert.equal(geomAndStyle.pvwBorder, 'rgb(16, 185, 129)', '左側 PVW 監視窗邊框須為翡翠綠 Tally #10B981');
+    assert.equal(geomAndStyle.pgmBorder, 'rgb(225, 29, 72)', '右側 PGM 監視窗邊框須為廣播紅 Tally #E11D48');
+    assert.ok(
+      geomAndStyle.pvwLeft < geomAndStyle.cutLeft && geomAndStyle.cutLeft < geomAndStyle.pgmLeft,
+      `必須符合廣播標準左 PVW ⇄ 中 CUT ⇄ 右 PGM 實體幾何排列 (pvw=${geomAndStyle.pvwLeft}, cut=${geomAndStyle.cutLeft}, pgm=${geomAndStyle.pgmLeft})`
+    );
+    assert.ok(
+      geomAndStyle.transportWidth > 400 && geomAndStyle.transportTop >= geomAndStyle.pgmBottom - 4,
+      '全寬度單一權威主控運輸列必須展開於雙監視器正下方'
+    );
 
-    // 2-A2. 驗證介面縮放 (80% / 90% / 100% / 110%) 切換與右下角播控艙零裁切 (rect.bottom <= innerHeight)
+    // 2-A2. 驗證頂部「⚙️ 顯示與主視覺」Popover 開閉、介面縮放 (80% / 90% / 100% / 110%) 切換與右下角播控艙零裁切
     const scaleAndDockCheck = await deskCdp.eval(`(() => {
+      const popToggle = document.getElementById('btnDisplaySettingsToggle');
+      const popover = document.getElementById('displaySettingsPopover');
+      if (popToggle) popToggle.click();
+      const popoverOpened = popover ? getComputedStyle(popover).display !== 'none' : false;
+
       const btn80 = document.querySelector('#uiScaleControl .btn-scale-opt[data-scale="0.8"]');
       const btn90 = document.querySelector('#uiScaleControl .btn-scale-opt[data-scale="0.9"]');
       const btn110 = document.querySelector('#uiScaleControl .btn-scale-opt[data-scale="1.1"]');
@@ -266,11 +308,13 @@ test('[Live-Reality-E2E] 真機 PowerPoint COM 雙簡報無縫切換 + 頁內動
       const font90 = getComputedStyle(document.body).fontSize;
       btn100.click();
       const font100 = getComputedStyle(document.body).fontSize;
+      if (popToggle && popoverOpened) popToggle.click();
 
       const dockBtn = document.getElementById('btnDeskMasterCutLive');
       const dockRect = dockBtn ? dockBtn.getBoundingClientRect() : null;
       return {
         ok: true,
+        popoverOpened,
         font80,
         font90,
         font100,
@@ -280,6 +324,7 @@ test('[Live-Reality-E2E] 真機 PowerPoint COM 雙簡報無縫切換 + 頁內動
       };
     })()`);
     assert.equal(scaleAndDockCheck.ok, true, '必須存在 80% / 90% / 100% / 110% 介面縮放按鈕');
+    assert.equal(scaleAndDockCheck.popoverOpened, true, '點擊頂部「⚙️ 顯示與主視覺」必須展開非阻斷 Popover');
     assert.notEqual(scaleAndDockCheck.font80, scaleAndDockCheck.font100, '切換 80% 與 100% 時計算字級必須實質突變 (Δ ≠ 0)');
     assert.notEqual(scaleAndDockCheck.font90, scaleAndDockCheck.font110, '切換 90% 與 110% 時計算字級必須實質突變 (Δ ≠ 0)');
     assert.ok(
@@ -565,14 +610,150 @@ test('[Live-Reality-E2E] 真機 PowerPoint COM 雙簡報無縫切換 + 頁內動
     fs.writeFileSync(shotPptTabPath, Buffer.from(shotPptTab.data, 'base64'));
     assert.equal(fs.existsSync(shotPptTabPath), true);
 
-    // 9. 驗證分頁按需出現與取消出現（預設僅顯示前 2 個、＋ 開啟隱藏分頁、全部隱藏收合喚回列、重新開啟復位）
+    // 8-B. 真機驗證「🗂️ 素材池 ＋ ⚡ 左下 6 宮格快捷盤 (上 4·5·6 / 下 1·2·3) ＋ Ctrl+1~6 背景放音不蓋大螢幕與圖片直上閉環」
+    // 建立真實 1 秒 440Hz WAV 音檔與 1280x720 SVG 圖卡上傳至永久素材池
+    const buildTinyWav = () => {
+      const sampleRate = 8000;
+      const numSamples = 8000; // 1.0 sec
+      const buf = Buffer.alloc(44 + numSamples * 2);
+      buf.write('RIFF', 0);
+      buf.writeUInt32LE(36 + numSamples * 2, 4);
+      buf.write('WAVEfmt ', 8);
+      buf.writeUInt32LE(16, 16);
+      buf.writeUInt16LE(1, 20); // PCM
+      buf.writeUInt16LE(1, 22); // Mono
+      buf.writeUInt32LE(sampleRate, 24);
+      buf.writeUInt32LE(sampleRate * 2, 28);
+      buf.writeUInt16LE(2, 32);
+      buf.writeUInt16LE(16, 34);
+      buf.write('data', 36);
+      buf.writeUInt32LE(numSamples * 2, 40);
+      for (let i = 0; i < numSamples; i++) {
+        const val = Math.round(Math.sin((2 * Math.PI * 440 * i) / sampleRate) * 4000);
+        buf.writeInt16LE(val, 44 + i * 2);
+      }
+      return buf;
+    };
+    const restCardSvg = Buffer.from(
+      `<?xml version="1.0" encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720"><rect width="1280" height="720" fill="#18181b"/><text x="640" y="380" text-anchor="middle" fill="#10b981" font-size="68" font-weight="bold">中場休息 15 分鐘</text></svg>`,
+      'utf8'
+    );
+    await fetch(`${baseUrl}/api/library/upload?filename=${encodeURIComponent('中場休息卡.svg')}&bindPad=1`, {
+      method: 'POST',
+      body: restCardSvg
+    });
+    await fetch(`${baseUrl}/api/library/upload?filename=${encodeURIComponent('暖場輕音樂.wav')}&bindPad=2`, {
+      method: 'POST',
+      body: buildTinyWav()
+    });
+    await fetch(`${baseUrl}/api/library/import-item`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        type: 'text',
+        payload: { title: '課前祈請文', text: '諸佛正法賢聖三寶尊，從今直至菩提永皈依。', fontSize: 60, theme: 'warm' },
+        bindPad: 4
+      })
+    });
+
+    await deskCdp.eval(`document.getElementById('dockTabBtnLibrary').click()`);
+    const shotboxGeom = await waitForCondition(async () => {
+      return await deskCdp.eval(`(() => {
+        const libCards = document.querySelectorAll('#libraryGridList .library-card').length;
+        const pads = [...document.querySelectorAll('#shotboxGrid .shotbox-pad')];
+        if (libCards < 3 || pads.length !== 6) return null;
+        const ids = pads.map((p) => Number(p.dataset.padId));
+        const r4 = pads[0].getBoundingClientRect();
+        const r5 = pads[1].getBoundingClientRect();
+        const r6 = pads[2].getBoundingClientRect();
+        const r1 = pads[3].getBoundingClientRect();
+        const r2 = pads[4].getBoundingClientRect();
+        const r3 = pads[5].getBoundingClientRect();
+        return {
+          ids,
+          libCards,
+          scrollW: document.documentElement.scrollWidth,
+          clientW: document.documentElement.clientWidth,
+          topRowAligned: Math.abs(r4.top - r5.top) < 3 && Math.abs(r5.top - r6.top) < 3 && r4.left < r5.left && r5.left < r6.left,
+          bottomRowBelow: r1.top >= r4.bottom - 2 && Math.abs(r1.top - r2.top) < 3 && r1.left < r2.left && r2.left < r3.left,
+          pad2BgBefore: getComputedStyle(pads[4]).backgroundColor
+        };
+      })()`);
+    }, 5000);
+    assert.ok(shotboxGeom, '素材池必須渲染 3 張卡片且左欄底部渲染 6 宮格方塊按鈕');
+    assert.deepEqual(shotboxGeom.ids, [4, 5, 6, 1, 2, 3], '6 宮格必須嚴格按上排 4·5·6、最底排 1·2·3 排列');
+    assert.equal(shotboxGeom.topRowAligned, true, '上排 Ctrl+4~6 必須水平對齊成 3 欄');
+    assert.equal(shotboxGeom.bottomRowBelow, true, '底排 Ctrl+1~3 必須位於上排正下方且成 3 欄');
+    assert.ok(shotboxGeom.scrollW <= shotboxGeom.clientW, '渲染素材池與 6 宮格後嚴禁產生任何水平捲軸');
+
+    // 按下 Ctrl+Numpad2 觸發方塊 #2 暖場音樂 ➔ 驗證背景音樂放出、方塊亮燈，但 PGM 仍為 PPT 不被蓋掉！
+    await deskCdp.eval(`window.dispatchEvent(new KeyboardEvent('keydown', { key: '2', code: 'Numpad2', ctrlKey: true, bubbles: true, cancelable: true }))`);
+    const bgAudioPlayingCheck = await waitForCondition(async () => {
+      return await deskCdp.eval(`(() => {
+        const bg = document.getElementById('bgAudioPlayer');
+        const pad2 = document.querySelector('#shotboxGrid .shotbox-pad[data-pad-id="2"]');
+        const modeBadge = document.getElementById('outputModeBadge')?.textContent || '';
+        if (!bg || bg.paused || !pad2 || !pad2.classList.contains('is-bg-audio-on')) return null;
+        return {
+          pad2BgAfter: getComputedStyle(pad2).backgroundColor,
+          modeBadge
+        };
+      })()`);
+    }, 4000);
+    assert.ok(bgAudioPlayingCheck, '按 Ctrl+2 必須立即播放背景音樂且方塊 #2 亮起播放燈號');
+    assert.notEqual(bgAudioPlayingCheck.pad2BgAfter, shotboxGeom.pad2BgBefore, '方塊 #2 計算樣式背景色必須實質突變 (Δ ≠ 0)');
+    assert.ok(bgAudioPlayingCheck.modeBadge.includes('PPT 播出中'), '播放方塊背景音樂時絕對不得蓋掉當前大螢幕 PPT 畫面');
+
+    // 再按一次 Ctrl+2 ➔ 驗證音樂立即停止且燈號恢復
+    await deskCdp.eval(`window.dispatchEvent(new KeyboardEvent('keydown', { key: '2', code: 'Digit2', ctrlKey: true, bubbles: true, cancelable: true }))`);
+    const bgAudioStoppedCheck = await waitForCondition(async () => {
+      return await deskCdp.eval(`(() => {
+        const bg = document.getElementById('bgAudioPlayer');
+        const pad2 = document.querySelector('#shotboxGrid .shotbox-pad[data-pad-id="2"]');
+        return bg && bg.paused && pad2 && !pad2.classList.contains('is-bg-audio-on');
+      })()`);
+    }, 3000);
+    assert.equal(bgAudioStoppedCheck, true, '再按一次同一顆方塊 #2 (Ctrl+2) 必須立即停止背景音樂並熄滅燈號');
+
+    // 切換 6 宮格為「直上 PGM」模式，按下 Ctrl+1 將「中場休息卡」直推上大螢幕，擷取快照後恢復 PPT
+    await deskCdp.eval(`document.getElementById('btnShotboxModePgm').click()`);
+    await waitForCondition(async () => {
+      return await deskCdp.eval(`document.getElementById('btnShotboxModePgm').classList.contains('active')`);
+    }, 3000);
+    await deskCdp.eval(`window.dispatchEvent(new KeyboardEvent('keydown', { key: '1', code: 'Numpad1', ctrlKey: true, bubbles: true, cancelable: true }))`);
+    const shotboxImgOnAir = await waitForCondition(async () => {
+      const deskOk = await deskCdp.eval(`(() => {
+        const pad1 = document.querySelector('#shotboxGrid .shotbox-pad[data-pad-id="1"]');
+        const img = document.getElementById('pgmPreviewImg');
+        return pad1 && pad1.classList.contains('is-pgm-tally') && img && img.complete && img.naturalWidth > 0;
+      })()`);
+      const stageOk = await stageCdp.eval(`(() => {
+        const img = document.getElementById('stageImage');
+        return img && getComputedStyle(img).display !== 'none' && img.complete && img.naturalWidth > 0;
+      })()`);
+      return deskOk && stageOk;
+    }, 5000);
+    assert.equal(shotboxImgOnAir, true, '切至直上 PGM 並按 Ctrl+1 後，主控台與第二螢幕 /stage 必須同步顯示休息圖卡且方塊 #1 亮起紅框 Tally');
+
+    const shotLibAndPads = await deskCdp.send('Page.captureScreenshot', { format: 'png' });
+    const shotLibAndPadsPath = path.join(artifactsDir, 'e2e-ppt-stage-deck-library-shotbox.png');
+    fs.writeFileSync(shotLibAndPadsPath, Buffer.from(shotLibAndPads.data, 'base64'));
+    assert.equal(fs.existsSync(shotLibAndPadsPath), true);
+
+    // 停止休息圖卡切回原簡報，保持全路徑來回閉環
+    await deskCdp.eval(`document.getElementById('btnPgmStopVideo').click()`);
+    await waitForCondition(async () => {
+      return await deskCdp.eval(`(document.getElementById('outputModeBadge')?.textContent || '').includes('PPT 播出中')`);
+    }, 4000);
+
+    // 9. 驗證分頁按需出現與取消出現（預設顯示 library, player, ppt、＋ 開啟隱藏分頁、全部隱藏收合喚回列、重新開啟復位）
     const defaultDockTabs = await deskCdp.eval(`(() => {
       const visible = [...document.querySelectorAll('#dockTabBar .dock-tab-btn')]
         .filter((b) => getComputedStyle(b).display !== 'none')
         .map((b) => b.dataset.dockTab);
       return visible;
     })()`);
-    assert.deepEqual(defaultDockTabs, ['player', 'ppt'], '冷啟動預設必須只顯示前 2 個分頁 (player, ppt)');
+    assert.deepEqual(defaultDockTabs, ['library', 'player', 'ppt'], '冷啟動預設必須顯示前 3 個常駐分頁 (library, player, ppt)');
 
     // 點擊「＋」開啟「📖 大慈恩手抄稿」
     await deskCdp.eval(`document.getElementById('btnDockTabAdd').click()`);
@@ -587,10 +768,53 @@ test('[Live-Reality-E2E] 真機 PowerPoint COM 雙簡報無縫切換 + 頁內動
     }, 3000);
     assert.equal(amrtfOpened, true, '透過「＋」選單必須能按需開啟「📖 大慈恩手抄稿」分頁');
 
+    // 驗證長官指定之開機黃金預設比例（左欄約 25%、上雙監約 54% : 下工作塢約 44%）與手抄稿工具列零裁切
+    const amrtfRatioAndToolbar = await deskCdp.eval(`(() => {
+      const winW = window.innerWidth;
+      const leftRect = document.getElementById('leftFlowColumn').getBoundingClientRect();
+      const rightRect = document.getElementById('rightControlColumn').getBoundingClientRect();
+      const masterRect = document.querySelector('.master-deck-section').getBoundingClientRect();
+      const dockRect = document.getElementById('rightMediaWorkspace').getBoundingClientRect();
+      const toolbarRect = document.querySelector('#dockPaneAmrtf .amrtf-dual-toolbar').getBoundingClientRect();
+      const vidBtnRect = document.getElementById('btnAmrtfToggleVideoFrame').getBoundingClientRect();
+      const rateRect = document.getElementById('amrtfRateSelect').getBoundingClientRect();
+      const saveBtnRect = document.getElementById('btnAmrtfSaveDefault').getBoundingClientRect();
+      return {
+        leftPct: (leftRect.width / winW) * 100,
+        masterPct: (masterRect.height / rightRect.height) * 100,
+        dockPct: (dockRect.height / rightRect.height) * 100,
+        toolbarRight: toolbarRect.right,
+        vidBtnRight: vidBtnRect.right,
+        rateRight: rateRect.right,
+        saveBtnRight: saveBtnRect.right,
+        vidBtnW: vidBtnRect.width
+      };
+    })()`);
+    assert.ok(
+      amrtfRatioAndToolbar.leftPct >= 23 && amrtfRatioAndToolbar.leftPct <= 27.5,
+      `開機預設左欄寬度須對齊黃金比例 ~25% (實測 ${amrtfRatioAndToolbar.leftPct.toFixed(1)}%)`
+    );
+    assert.ok(
+      amrtfRatioAndToolbar.dockPct >= 40 && amrtfRatioAndToolbar.dockPct <= 53,
+      `開機預設下方工作塢高度須寬敞舒展 ~47% (實測 master=${amrtfRatioAndToolbar.masterPct.toFixed(1)}%, dock=${amrtfRatioAndToolbar.dockPct.toFixed(1)}%)`
+    );
+    assert.ok(
+      amrtfRatioAndToolbar.vidBtnW > 30 &&
+      amrtfRatioAndToolbar.vidBtnRight <= amrtfRatioAndToolbar.toolbarRight + 2 &&
+      amrtfRatioAndToolbar.rateRight <= amrtfRatioAndToolbar.toolbarRight + 2 &&
+      amrtfRatioAndToolbar.saveBtnRight <= amrtfRatioAndToolbar.toolbarRight + 2,
+      '大慈恩手抄稿頂部工具列按鈕 (全文字/倍速/設為預設) 必須 100% 完整露出嚴禁橫向裁切'
+    );
+
+    const shotAmrtfTab = await deskCdp.send('Page.captureScreenshot', { format: 'png' });
+    const shotAmrtfTabPath = path.join(artifactsDir, 'e2e-ppt-stage-deck-amrtf-tab.png');
+    fs.writeFileSync(shotAmrtfTabPath, Buffer.from(shotAmrtfTab.data, 'base64'));
+    assert.equal(fs.existsSync(shotAmrtfTabPath), true);
+
     // 依序點擊目前所有可見分頁的「×」全部隱藏 ➔ 驗證進入極細喚回列收合態且雙監視器高度擴大
     const monitorHeightBeforeCollapse = await deskCdp.eval(`document.querySelector('.master-deck-section').getBoundingClientRect().height`);
     await deskCdp.eval(`(() => {
-      for (const tabId of ['player', 'ppt', 'amrtf']) {
+      for (const tabId of ['library', 'player', 'ppt', 'amrtf']) {
         const closeEl = document.querySelector(\`#dockTabBar [data-close-dock-tab="\${tabId}"]\`);
         if (closeEl) closeEl.click();
       }
@@ -630,6 +854,91 @@ test('[Live-Reality-E2E] 真機 PowerPoint COM 雙簡報無縫切換 + 頁內動
       })()`);
     }, 3000);
     assert.equal(restoredNotice, true, '從全隱藏喚回列開啟分頁必須立即展開工作塢並寫入 localStorage');
+
+    // 10. 驗證雙監視器「🖱️ 互動鎖」、PiP 收合避讓、PPT 空白處 A2 防誤翻頁與 CUT 自動上鎖來回閉環
+    const lockBefore = await deskCdp.eval(`(() => {
+      const pgmBtn = document.getElementById('btnPgmMouseLock');
+      const pvwBtn = document.getElementById('btnPvwMouseLock');
+      return {
+        pgmText: pgmBtn?.textContent?.trim() || '',
+        pgmBg: pgmBtn ? getComputedStyle(pgmBtn).backgroundColor : '',
+        pvwText: pvwBtn?.textContent?.trim() || ''
+      };
+    })()`);
+    assert.ok(lockBefore.pgmText.includes('互動鎖'), 'PGM 預設必須處於 🔒 互動鎖上鎖狀態');
+    assert.ok(lockBefore.pvwText.includes('互動開'), 'PVW 預設必須處於 🖱️ 互動開狀態');
+
+    // 點擊解鎖 PGM 互動鎖 ➔ 驗證計算樣式實質突變 (Δ ≠ 0) 並擷取解鎖態實體快照
+    await deskCdp.eval(`document.getElementById('btnPgmMouseLock').click()`);
+    const lockUnlocked = await waitForCondition(async () => {
+      return await deskCdp.eval(`(() => {
+        const pgmBtn = document.getElementById('btnPgmMouseLock');
+        if (!pgmBtn || !pgmBtn.classList.contains('is-unlocked')) return null;
+        return {
+          pgmText: pgmBtn.textContent.trim(),
+          pgmBg: getComputedStyle(pgmBtn).backgroundColor,
+          scrollWidth: document.documentElement.scrollWidth,
+          clientWidth: document.documentElement.clientWidth
+        };
+      })()`);
+    }, 3000);
+    assert.ok(lockUnlocked, '點擊 btnPgmMouseLock 後必須切換為解鎖狀態');
+    assert.notEqual(lockUnlocked.pgmBg, lockBefore.pgmBg, 'PGM 互動鎖解鎖前後背景色必須實質突變 (Δ ≠ 0)');
+    assert.ok(lockUnlocked.scrollWidth <= lockUnlocked.clientWidth, '解鎖狀態下全視窗必須維持零水平溢位');
+
+    // 測試有載入 PPT 之 PGM 右下角 PiP ▾ 收合與展開來回閉環，並確認空槽 PVW 不殘留 PiP
+    await deskCdp.eval(`document.getElementById('btnPgmPipToggle').click()`);
+    const pipCollapsedOk = await waitForCondition(async () => {
+      return await deskCdp.eval(`(() => {
+        const pgmPip = document.getElementById('pgmNextPip');
+        const pvwPip = document.getElementById('pvwNextPip');
+        return pgmPip &&
+               pgmPip.classList.contains('is-pip-collapsed') &&
+               pgmPip.getBoundingClientRect().height <= 26 &&
+               pgmPip.getBoundingClientRect().height >= 14 &&
+               getComputedStyle(pvwPip).display === 'none';
+      })()`);
+    }, 2500);
+    assert.equal(pipCollapsedOk, true, '點擊 btnPgmPipToggle 必須將右下角下一頁小縮圖收合為極細貼邊膠囊，且空槽 PVW 不殘留 PiP');
+
+    const shotMouseLock = await deskCdp.send('Page.captureScreenshot', { format: 'png' });
+    const shotMouseLockPath = path.join(artifactsDir, 'e2e-ppt-stage-deck-mouse-lock.png');
+    fs.writeFileSync(shotMouseLockPath, Buffer.from(shotMouseLock.data, 'base64'));
+    assert.equal(fs.existsSync(shotMouseLockPath), true);
+
+    // 還原 PGM PiP 展開，並先載入簡報 01 至 PVW 以實測 PVW 畫面空白處 A2 防呆點擊
+    await deskCdp.eval(`document.getElementById('btnPgmPipToggle').click()`);
+    await waitForCondition(async () => {
+      return await deskCdp.eval(`!document.getElementById('pgmNextPip')?.classList.contains('is-pip-collapsed')`);
+    }, 2500);
+    await deskCdp.eval(`document.querySelector('#scheduleQueueList .pool-item .btn-load-pvw-universal[data-type="ppt"]')?.click()`);
+    await waitForCondition(async () => {
+      return await deskCdp.eval(`(document.getElementById('pvwPageBadge')?.textContent || '').includes('1 /')`);
+    }, 4000);
+
+    // 真實 CDP 滑鼠點擊 PVW 畫面空白處 ➔ 驗證 A2 防呆（不誤翻下一頁）
+    const pvwSlideBeforeClick = await deskCdp.eval(`document.getElementById('pvwPageBadge')?.textContent?.trim() || ''`);
+    const pvwBoxCenter = await deskCdp.eval(`(() => {
+      const r = document.getElementById('pvwStageBox').getBoundingClientRect();
+      return { x: Math.round(r.left + r.width * 0.25), y: Math.round(r.top + r.height * 0.25) };
+    })()`);
+    await deskCdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: pvwBoxCenter.x, y: pvwBoxCenter.y, button: 'left', clickCount: 1 });
+    await deskCdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: pvwBoxCenter.x, y: pvwBoxCenter.y, button: 'left', clickCount: 1 });
+    await new Promise((r) => setTimeout(r, 450));
+    const pvwSlideAfterClick = await deskCdp.eval(`document.getElementById('pvwPageBadge')?.textContent?.trim() || ''`);
+    assert.equal(pvwSlideAfterClick, pvwSlideBeforeClick, 'A2 鐵律：在 PPT 畫面點到空白背景時絕不可誤翻頁');
+
+    // 按下中央 CUT 切換 ➔ 驗證 PGM 互動鎖自動跳回 🔒 上鎖且樣式恢復原狀！
+    await deskCdp.eval(`document.getElementById('btnCutSwap').click()`);
+    const relockedAfterCut = await waitForCondition(async () => {
+      return await deskCdp.eval(`(() => {
+        const pgmBtn = document.getElementById('btnPgmMouseLock');
+        return pgmBtn && !pgmBtn.classList.contains('is-unlocked') && pgmBtn.textContent.includes('互動鎖')
+          ? getComputedStyle(pgmBtn).backgroundColor
+          : null;
+      })()`);
+    }, 3500);
+    assert.equal(relockedAfterCut, lockBefore.pgmBg, '按下 CUT 後 PGM 互動鎖必須自動跳回 🔒 上鎖並恢復初始樣式');
   } finally {
     if (deskCdp) deskCdp.close();
     if (stageCdp) stageCdp.close();
@@ -638,5 +947,7 @@ test('[Live-Reality-E2E] 真機 PowerPoint COM 雙簡報無縫切換 + 頁內動
     try { fs.rmSync(userDataDir, { recursive: true, force: true }); } catch { }
     try { fs.rmSync(e2eSlidesDir, { recursive: true, force: true }); } catch { }
     try { fs.rmSync(e2eVideosDir, { recursive: true, force: true }); } catch { }
+    try { fs.rmSync(e2ePreviewsDir, { recursive: true, force: true }); } catch { }
+    try { fs.rmSync(e2eLibraryDir, { recursive: true, force: true }); } catch { }
   }
 });

@@ -28,10 +28,12 @@ import { WebStageController } from './src/core/web-stage-controller.mjs';
 import { LamrimQueryBridge } from './src/core/lamrim-query-bridge.mjs';
 import { FlightRecorder } from './src/core/flight-recorder.mjs';
 import { VirtualDisplayManager } from './src/core/virtual-display-manager.mjs';
+import { resolveEffectiveStageScreen } from './src/core/virtual-display-logic.mjs';
 import { resolveMonitorMouseDecision } from './src/core/monitor-mouse-logic.mjs';
 import { OverlayCueStore } from './src/core/overlay-cue-store.mjs';
 import { OverlayStageEngine } from './src/core/overlay-stage-engine.mjs';
 import { tickDskChannels } from './src/core/overlay-logic.mjs';
+import { findMatchingLibraryItemForFlow } from './src/core/shotbox-pool-logic.mjs';
 import { evaluateSystemHealth, parseTasklistCsvMemoryMap } from './src/core/system-health-logic.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -129,7 +131,8 @@ export async function createPptStageServer({
   amrtfAutoConnect = false,
   amrtfDir = '',
   amrtfDeskUrl = process.env.AMRTF_DESK_URL || 'https://www.amrtf.org/zh-hant/',
-  mockVirtualDisplayDriverInstalled = true
+  mockVirtualDisplayDriverInstalled = true,
+  mockSingleScreen = false
 } = {}) {
   const flightRecorder = new FlightRecorder({ logsDir, retentionDays: 7 });
   flightRecorder.record('system', 'SERVER_INIT', { port, mockPpt, targetDisplay });
@@ -169,7 +172,22 @@ export async function createPptStageServer({
     }
   } catch { }
 
-  let currentScreenInfo = await pptEngine.start();
+  if (mockPpt && mockSingleScreen) {
+    pptEngine.screenInfo = {
+      deviceName: '\\\\.\\DISPLAY1',
+      primary: true,
+      x: 0,
+      y: 0,
+      width: 1920,
+      height: 1080,
+      workX: 0,
+      workY: 0,
+      workWidth: 1920,
+      workHeight: 1032
+    };
+  }
+  let stagePipVisible = true;
+  let currentScreenInfo = resolveEffectiveStageScreen(await pptEngine.start(), { pipVisible: stagePipVisible });
   const screenInfo = currentScreenInfo;
   let pptMetaMap = {};
   let libraryPptMetaMap = {};
@@ -288,38 +306,54 @@ export async function createPptStageServer({
 
   const wsClients = new Set();
   let activeStageConnections = 0;
+  let activeStandaloneStageConnections = 0;
+  let stageBrowserProc = null;
 
   function launchStageBrowserWindow(bounds) {
-    if (mockPpt || process.env.NO_BROWSER || !bounds || bounds.primary) return;
+    if (mockPpt || process.env.NO_BROWSER || !bounds) return;
+    const isSingle = Boolean(bounds.primary);
+    if (isSingle && (!bounds.pipVisible || !stagePipVisible)) return;
+    if (activeStandaloneStageConnections > 0) return;
+    if (stageBrowserProc && !stageBrowserProc.killed && stageBrowserProc.exitCode === null) return;
     const browser = findBrowserExe();
     if (!browser) return;
     const srvPort = server?.address?.()?.port || port;
     const stageProfileDir = path.join(os.tmpdir(), 'ppt-stage-deck-stage-profile');
+    const args = [
+      `--user-data-dir=${stageProfileDir}`,
+      `--window-position=${Math.round(bounds.x || 0)},${Math.round(bounds.y || 0)}`,
+      `--window-size=${Math.round(bounds.width || 560)},${Math.round(bounds.height || 315)}`,
+      '--disable-session-crashed-bubble',
+      '--autoplay-policy=no-user-gesture-required',
+      '--disable-backgrounding-occluded-windows',
+      '--disable-renderer-backgrounding',
+      '--disable-features=CalculateNativeWinOcclusion',
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--hide-scrollbars'
+    ];
+    if (isSingle) {
+      args.push(`--app=http://127.0.0.1:${srvPort}/stage?standalone=1&pip=1`);
+    } else {
+      args.push('--kiosk', `http://127.0.0.1:${srvPort}/stage?standalone=1`);
+    }
     try {
-      spawn(browser, [
-        `--user-data-dir=${stageProfileDir}`,
-        '--kiosk',
-        `--window-position=${bounds.x},${bounds.y}`,
-        `--window-size=${bounds.width},${bounds.height}`,
-        '--disable-session-crashed-bubble',
-        '--autoplay-policy=no-user-gesture-required',
-        '--disable-backgrounding-occluded-windows',
-        '--disable-renderer-backgrounding',
-        '--disable-features=CalculateNativeWinOcclusion',
-        '--no-first-run',
-        '--no-default-browser-check',
-        '--hide-scrollbars',
-        `http://127.0.0.1:${srvPort}/stage`
-      ], { detached: true, stdio: 'ignore' }).unref();
+      const cp = spawn(browser, args, { detached: true, stdio: 'ignore' });
+      stageBrowserProc = cp;
+      cp.on('exit', () => {
+        if (stageBrowserProc === cp) stageBrowserProc = null;
+      });
+      cp.unref();
     } catch { }
   }
 
   async function syncDisplayTopologyAfterChange(vddStatus) {
+    pptEngine.pipVisible = stagePipVisible;
     const refreshRes = await pptEngine.refreshScreen(vddStatus?.targetScreen || null);
     if (refreshRes && refreshRes.screen) {
-      currentScreenInfo = refreshRes.screen;
+      currentScreenInfo = resolveEffectiveStageScreen(refreshRes.screen, { pipVisible: stagePipVisible });
     } else if (vddStatus && vddStatus.targetScreen) {
-      currentScreenInfo = vddStatus.targetScreen;
+      currentScreenInfo = resolveEffectiveStageScreen(vddStatus.targetScreen, { pipVisible: stagePipVisible });
     }
     stateMachine.state.targetDisplay = currentScreenInfo.deviceName || '\\\\.\\DISPLAY2';
     stateMachine.state.stageScreen = {
@@ -330,19 +364,57 @@ export async function createPptStageServer({
     try { await webStageController.updateStageBounds(currentScreenInfo); } catch { }
     try { await overlayEngine.updateStageBounds(currentScreenInfo); } catch { }
     try { await syncOverlayStage(true); } catch { }
-    if (!currentScreenInfo.primary && activeStageConnections === 0) {
+    if (activeStandaloneStageConnections === 0 && (!currentScreenInfo.primary || stagePipVisible)) {
       launchStageBrowserWindow(currentScreenInfo);
     }
     broadcastEvent('VIRTUAL_DISPLAY_UPDATE', {
       virtualDisplay: vddStatus,
+      screen: currentScreenInfo,
+      pipVisible: stagePipVisible
+    });
+    broadcastEvent('STAGE_PIP_UPDATE', {
+      isSingleScreen: Boolean(currentScreenInfo.primary),
+      pipVisible: stagePipVisible,
       screen: currentScreenInfo
     });
     broadcastState();
   }
 
+  async function setStagePipVisibility(nextVisible) {
+    stagePipVisible = Boolean(nextVisible);
+    const res = await pptEngine.setPipVisibility(stagePipVisible);
+    if (res && res.screen) {
+      currentScreenInfo = resolveEffectiveStageScreen(res.screen, { pipVisible: stagePipVisible });
+    } else {
+      currentScreenInfo = resolveEffectiveStageScreen(currentScreenInfo, { pipVisible: stagePipVisible });
+    }
+    stateMachine.state.targetDisplay = currentScreenInfo.deviceName || '\\\\.\\DISPLAY1';
+    stateMachine.state.stageScreen = {
+      width: currentScreenInfo.width || 560,
+      height: currentScreenInfo.height || 315
+    };
+    try { await amrtfController.updateStageBounds(currentScreenInfo); } catch { }
+    try { await webStageController.updateStageBounds(currentScreenInfo); } catch { }
+    try { await overlayEngine.updateStageBounds(currentScreenInfo); } catch { }
+    try { await syncOverlayStage(true); } catch { }
+    if (currentScreenInfo.primary && stagePipVisible && activeStandaloneStageConnections === 0) {
+      launchStageBrowserWindow(currentScreenInfo);
+    }
+    const payload = {
+      ok: true,
+      isSingleScreen: Boolean(currentScreenInfo.primary),
+      pipVisible: stagePipVisible,
+      screen: currentScreenInfo
+    };
+    broadcastEvent('STAGE_PIP_UPDATE', payload);
+    broadcastState();
+    return payload;
+  }
+
   const broadcastStats = { sentCount: 0, coalescedCount: 0 };
   let pendingBroadcastScheduled = false;
-  let stateRev = 0;
+  let stateRev = 1;
+  let lastBroadcastedRev = 0;
 
   function cancelPendingBroadcast() {
     pendingBroadcastScheduled = false;
@@ -581,7 +653,10 @@ export async function createPptStageServer({
       }
       pendingBroadcastScheduled = false;
       broadcastStats.sentCount += 1;
-      stateRev += 1;
+      if (stateRev <= lastBroadcastedRev) {
+        stateRev += 1;
+      }
+      lastBroadcastedRev = stateRev;
       broadcastEvent('STATE_UPDATE', stateMachine.getState(), { rev: stateRev });
     });
   }
@@ -966,6 +1041,7 @@ export async function createPptStageServer({
     }
 
     // 先行廣播樂觀狀態，確保前端 UI 即刻更新預覽圖與標題，絕不因背景 PowerPoint COM 耗時而卡住畫面！
+    stateRev += 1;
     broadcastState();
     if (
       String(action).startsWith('OVERLAY_') ||
@@ -1036,7 +1112,6 @@ export async function createPptStageServer({
           if (swapRes && swapRes.ok && swapRes.pvw) {
             stateMachine.dispatch(DECK_ACTIONS.SYNC_PPT_RUNTIME, { slot: 'pvw', ...swapRes.pvw, deckId: nextState.pvw.deckId });
           }
-          await pptEngine.setStageMode(nextState.outputMode);
         } else {
           // 單 PPT 從 PVW 切上 PGM（原 PGM 為影片、文件或空槽）
           const slotRes = await pptEngine.setSlots({
@@ -1164,6 +1239,32 @@ export async function createPptStageServer({
           webStageController.loadPreview(nextPvwWeb, { zoom: Number(nextState.webStage?.zoom) || 1.0 }).catch(() => { });
         }
       }
+    }
+
+    await syncOverlayStage();
+    const zOrderStageActions = new Set([
+      DECK_ACTIONS.CUT_SWAP,
+      DECK_ACTIONS.LOAD_PGM,
+      DECK_ACTIONS.PLAY_MEDIA_PGM,
+      DECK_ACTIONS.PLAY_VIDEO,
+      DECK_ACTIONS.STOP_VIDEO,
+      DECK_ACTIONS.PLAY_AMRTF_PGM,
+      DECK_ACTIONS.PLAY_WEB_PGM,
+      DECK_ACTIONS.PLAY_TEXT_PGM,
+      DECK_ACTIONS.TOGGLE_BLACK,
+      DECK_ACTIONS.TOGGLE_KV_MODE,
+      DECK_ACTIONS.PGM_NEXT,
+      DECK_ACTIONS.PGM_PREV,
+      DECK_ACTIONS.PGM_GOTO
+    ]);
+    const latestOverlayState = stateMachine.getState();
+    if (
+      zOrderStageActions.has(action) &&
+      !latestOverlayState.isBlackScreen &&
+      Array.isArray(latestOverlayState.pgmOverlays) &&
+      latestOverlayState.pgmOverlays.length > 0
+    ) {
+      await overlayEngine.ensureTopmost();
     }
 
     stateRev += 1;
@@ -1413,11 +1514,43 @@ export async function createPptStageServer({
       return;
     }
 
-    // 執行一鍵更新
+    // 執行一鍵更新（更新成功且允許重啟時，先優雅釋放舊引擎與埠號再背景重啟）
     if (pathname === '/api/perform-update' && req.method === 'POST') {
       updater.performUpdate().then((result) => {
+        const shouldRestart = Boolean(
+          result &&
+          result.ok &&
+          result.needsRestart &&
+          !mockPpt &&
+          process.env.STAGE_DECK_NO_RESTART !== '1'
+        );
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify(result));
+        res.end(JSON.stringify({ ...result, restarting: shouldRestart }));
+
+        if (shouldRestart) {
+          setTimeout(async () => {
+            try {
+              await triggerGracefulShutdown({
+                exitProcess: false,
+                closeHttpServer: true,
+                purgeAssets: false,
+                restoreVirtualDisplay: false
+              });
+            } catch { }
+            try {
+              const serverScript = path.join(__dirname, 'server.mjs');
+              const restartCmd = `timeout /t 2 /nobreak >nul & start "" /B "${process.execPath}" "${serverScript}"`;
+              const child = spawn('cmd.exe', ['/d', '/c', restartCmd], {
+                cwd: __dirname,
+                detached: true,
+                stdio: 'ignore',
+                windowsHide: true
+              });
+              child.unref();
+            } catch { }
+            process.exit(0);
+          }, 350);
+        }
       }).catch((err) => {
         res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ ok: false, error: err.message }));
@@ -2330,7 +2463,6 @@ export async function createPptStageServer({
         try {
           const parsed = JSON.parse(body || '{}');
           const updatedState = await handleAction(parsed.action, parsed.payload || {});
-          stateRev += 1;
           res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify({ ok: true, state: updatedState, rev: stateRev }));
         } catch (err) {
@@ -3319,7 +3451,50 @@ export async function createPptStageServer({
         try {
           const parsed = JSON.parse(body || '{}');
           const { type, id, payload, bindPad, customTitle = '' } = parsed;
+          const reuseExisting = parsed.reuseExisting !== undefined ? Boolean(parsed.reuseExisting) : Boolean(bindPad);
           let result = null;
+
+          if (reuseExisting && id) {
+            const curStateForReuse = stateMachine.getState();
+            let flowItem = payload && typeof payload === 'object' ? payload : null;
+            if (!flowItem) {
+              if (type === 'image') flowItem = (curStateForReuse.imagePool || []).find((x) => x.id === id) || null;
+              else if (type === 'video') flowItem = (curStateForReuse.videoPool || []).find((x) => x.id === id) || null;
+              else if (type === 'audio') flowItem = (curStateForReuse.audioPool || []).find((x) => x.id === id) || null;
+              else if (type === 'ppt') flowItem = (curStateForReuse.pptPool || []).find((x) => x.id === id) || null;
+              else if (type === 'pdf' || type === 'word') flowItem = (curStateForReuse.docPool || []).find((x) => x.id === id) || null;
+              else if (type === 'text') flowItem = (curStateForReuse.textPool || []).find((x) => x.id === id) || null;
+              else if (type === 'amrtf') flowItem = amrtfCueStore.getCue(id) || (curStateForReuse.amrtfCuePool || []).find((x) => x.id === id) || null;
+              else if (type === 'web') flowItem = (curStateForReuse.webCuePool || []).find((x) => x.id === id) || null;
+              else if (type === 'overlay') flowItem = stateMachine.findOverlayCue(id) || null;
+            }
+            const currentLibraryPool = libraryStore.scanAll(libraryPptMetaMap, libraryDocMetaMap);
+            const existingLib = findMatchingLibraryItemForFlow({
+              libraryItems: currentLibraryPool,
+              type,
+              id,
+              flowItem
+            });
+            if (existingLib) {
+              const padNum = Number(bindPad);
+              if (Number.isInteger(padNum) && padNum >= 1 && padNum <= 6) {
+                libraryStore.assignPad(padNum, existingLib.id);
+              }
+              stateMachine.setPools({
+                libraryPool: currentLibraryPool,
+                shotbox: libraryStore.loadShotbox()
+              });
+              broadcastState();
+              res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify({
+                ok: true,
+                libraryId: existingLib.id,
+                reused: true,
+                state: stateMachine.getState()
+              }));
+              return;
+            }
+          }
 
           if (type === 'image' || type === 'video' || type === 'audio' || type === 'ppt' || type === 'pdf' || type === 'word') {
             const curState = stateMachine.getState();
@@ -4061,7 +4236,7 @@ export async function createPptStageServer({
     if (pathname === '/api/virtual-display/status' && req.method === 'GET') {
       virtualDisplayManager.getStatus().then((status) => {
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ ...status, screen: currentScreenInfo }));
+        res.end(JSON.stringify({ ...status, screen: currentScreenInfo, pipVisible: stagePipVisible }));
       }).catch((err) => {
         res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ ok: false, error: err?.message || 'status_error' }));
@@ -4078,7 +4253,7 @@ export async function createPptStageServer({
             await syncDisplayTopologyAfterChange(status);
           }
           res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ ...status, screen: currentScreenInfo }));
+          res.end(JSON.stringify({ ...status, screen: currentScreenInfo, pipVisible: stagePipVisible }));
         } catch (err) {
           res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify({ ok: false, error: err?.message || 'enable_error' }));
@@ -4094,7 +4269,7 @@ export async function createPptStageServer({
           const status = await virtualDisplayManager.disable();
           await syncDisplayTopologyAfterChange(status);
           res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ ...status, screen: currentScreenInfo }));
+          res.end(JSON.stringify({ ...status, screen: currentScreenInfo, pipVisible: stagePipVisible }));
         } catch (err) {
           res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify({ ok: false, error: err?.message || 'disable_error' }));
@@ -4112,12 +4287,43 @@ export async function createPptStageServer({
             await syncDisplayTopologyAfterChange(status);
           }
           res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ ...status, screen: currentScreenInfo }));
+          res.end(JSON.stringify({ ...status, screen: currentScreenInfo, pipVisible: stagePipVisible }));
         } catch (err) {
           res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify({ ok: false, error: err?.message || 'setup_error' }));
         }
       })();
+      return;
+    }
+
+    // 🗗 單螢幕置頂子母小舞台 (PiP) 狀態查詢與一鍵顯隱切換 API
+    if (pathname === '/api/stage-pip/status' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({
+        ok: true,
+        isSingleScreen: Boolean(currentScreenInfo.primary),
+        pipVisible: stagePipVisible,
+        screen: currentScreenInfo
+      }));
+      return;
+    }
+
+    if (pathname === '/api/stage-pip/toggle' && req.method === 'POST') {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', async () => {
+        try {
+          const parsed = body ? JSON.parse(body) : {};
+          const nextVisible = typeof parsed.visible === 'boolean' ? parsed.visible : !stagePipVisible;
+          flightRecorder.record('user', 'STAGE_PIP_TOGGLE', { visible: nextVisible });
+          const result = await setStagePipVisibility(nextVisible);
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify(result));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: err?.message || 'stage_pip_toggle_error' }));
+        }
+      });
       return;
     }
 
@@ -4128,10 +4334,44 @@ export async function createPptStageServer({
   let isShuttingDown = false;
   let activeDeskConnections = 0;
   let shutdownTimer = null;
+  let topologyPollTimer = null;
+  let topologyPollBusy = false;
 
-  async function triggerGracefulShutdown({ exitProcess = true, closeHttpServer = true } = {}) {
+  if (!mockPpt && !process.env.DISABLE_TOPOLOGY_POLL) {
+    topologyPollTimer = setInterval(async () => {
+      if (isShuttingDown || topologyPollBusy) return;
+      topologyPollBusy = true;
+      try {
+        const probe = await pptEngine.probeTopology();
+        if (probe && probe.ok && probe.screen) {
+          const prevPrimary = Boolean(currentScreenInfo?.primary);
+          const nextPrimary = Boolean(probe.screen.primary);
+          const prevDev = String(currentScreenInfo?.deviceName || '');
+          const nextDev = String(probe.screen.deviceName || '');
+          if (prevPrimary !== nextPrimary || prevDev !== nextDev) {
+            const vddStatus = await virtualDisplayManager.getStatus().catch(() => null);
+            await syncDisplayTopologyAfterChange(vddStatus);
+          }
+        }
+      } catch { } finally {
+        topologyPollBusy = false;
+      }
+    }, 4000);
+    if (typeof topologyPollTimer.unref === 'function') topologyPollTimer.unref();
+  }
+
+  async function triggerGracefulShutdown({
+    exitProcess = true,
+    closeHttpServer = true,
+    purgeAssets = true,
+    restoreVirtualDisplay = true
+  } = {}) {
     if (isShuttingDown) return;
     isShuttingDown = true;
+    if (topologyPollTimer) {
+      clearInterval(topologyPollTimer);
+      topologyPollTimer = null;
+    }
     cancelPendingBroadcast();
     stopMacroLiveTicker();
     stopOverlayPruneTimer();
@@ -4163,21 +4403,23 @@ export async function createPptStageServer({
     } catch { }
 
     // 正常退場時一併清空 slides, videos, previews, images, audios, key-visual 所有已載入檔案
-    // (防禦：若為 mockPpt 測試且未傳入隔離目錄，避免並行測試誤刪真實 assets/previews)
-    try {
-      const isDefaultSharedAssets = mockPpt && path.resolve(previewsDir) === path.resolve(path.join(__dirname, 'assets', 'previews'));
-      if (!isDefaultSharedAssets) {
-        poolManager.purgeAllAssets([keyVisualDir]);
-      }
-      stateMachine.setPools({
-        pptPool: [],
-        docPool: [],
-        videoPool: [],
-        imagePool: [],
-        audioPool: []
-      });
-      stateMachine.dispatch(DECK_ACTIONS.CLEAR_KEY_VISUAL);
-    } catch { }
+    // (防禦：若為 mockPpt 測試且未傳入隔離目錄，避免並行測試誤刪真實 assets/previews；線上更新重啟時保留素材)
+    if (purgeAssets) {
+      try {
+        const isDefaultSharedAssets = mockPpt && path.resolve(previewsDir) === path.resolve(path.join(__dirname, 'assets', 'previews'));
+        if (!isDefaultSharedAssets) {
+          poolManager.purgeAllAssets([keyVisualDir]);
+        }
+        stateMachine.setPools({
+          pptPool: [],
+          docPool: [],
+          videoPool: [],
+          imagePool: [],
+          audioPool: []
+        });
+        stateMachine.dispatch(DECK_ACTIONS.CLEAR_KEY_VISUAL);
+      } catch { }
+    }
 
     try { await docEngine.shutdown(); } catch { }
 
@@ -4191,7 +4433,9 @@ export async function createPptStageServer({
     try { await webStageController.stop(); } catch { }
     try { await overlayEngine.shutdown(); } catch { }
     try { await lamrimQueryBridge.stop(); } catch { }
-    try { await virtualDisplayManager.shutdownRestoreIfNeeded(); } catch { }
+    if (restoreVirtualDisplay) {
+      try { await virtualDisplayManager.shutdownRestoreIfNeeded(); } catch { }
+    }
 
     if (closeHttpServer) {
       try {
@@ -4219,6 +4463,7 @@ export async function createPptStageServer({
     const reqUrl = req?.url || '';
     const isDesk = reqUrl.includes('client=desk');
     const isStage = reqUrl.includes('client=stage');
+    const isStandaloneStage = isStage && reqUrl.includes('standalone=1');
     if (isDesk) {
       activeDeskConnections++;
       if (shutdownTimer) {
@@ -4229,11 +4474,17 @@ export async function createPptStageServer({
     if (isStage) {
       activeStageConnections++;
     }
+    if (isStandaloneStage) {
+      activeStandaloneStageConnections++;
+    }
 
     if (!mockPpt && isStage) {
       setTimeout(() => {
         const curMode = stateMachine.getState().outputMode;
         pptEngine.setStageMode(curMode).catch(() => { });
+        if (isStandaloneStage) {
+          pptEngine.setPipVisibility(stagePipVisible).catch(() => { });
+        }
       }, 250);
     }
     ws.send(JSON.stringify({
@@ -4241,9 +4492,11 @@ export async function createPptStageServer({
       data: {
         lanIp: getLanIPv4(),
         port: server.address()?.port || actualPort,
-        screen: currentScreenInfo
+        screen: currentScreenInfo,
+        pipVisible: stagePipVisible
       }
     }));
+    lastBroadcastedRev = Math.max(lastBroadcastedRev, stateRev);
     ws.send(JSON.stringify({
       type: 'STATE_UPDATE',
       data: stateMachine.getState(),
@@ -4253,6 +4506,9 @@ export async function createPptStageServer({
       wsClients.delete(ws);
       if (isStage) {
         activeStageConnections = Math.max(0, activeStageConnections - 1);
+      }
+      if (isStandaloneStage) {
+        activeStandaloneStageConnections = Math.max(0, activeStandaloneStageConnections - 1);
       }
       if (isDesk) {
         activeDeskConnections = Math.max(0, activeDeskConnections - 1);
@@ -4285,10 +4541,15 @@ export async function createPptStageServer({
     flightRecorder,
     virtualDisplayManager,
     screenInfo: currentScreenInfo,
+    launchStageWindow: () => launchStageBrowserWindow(currentScreenInfo),
     handleAction,
     broadcastState,
     close: async () => {
       isShuttingDown = true;
+      if (topologyPollTimer) {
+        clearInterval(topologyPollTimer);
+        topologyPollTimer = null;
+      }
       cancelPendingBroadcast();
       stopMacroLiveTicker();
       stopOverlayPruneTimer();
@@ -4376,39 +4637,21 @@ function findBrowserExe() {
 
 if (process.argv[1] && path.resolve(process.argv[1]).toLowerCase() === __filename.toLowerCase()) {
   const port = Number(process.env.PORT) || 8890;
-  createPptStageServer({ port }).then(({ port: boundPort, screenInfo }) => {
+  createPptStageServer({ port }).then(({ port: boundPort, screenInfo, launchStageWindow }) => {
     const lanIp = getLanIPv4();
     console.log('═══════════════════════════════════════════════════════════════');
     console.log('  🎛️ PPT 現場導播控場台 (PPT Stage Deck · Material LIFF Style)');
     console.log(`  🖥️ 電腦主控台: http://127.0.0.1:${boundPort}`);
     console.log(`  📱 手機遙控台: http://${lanIp}:${boundPort}`);
-    console.log(`  🎬 第二螢幕艙: http://127.0.0.1:${boundPort}/stage (${screenInfo.deviceName})`);
+    console.log(`  🎬 第二螢幕艙: http://127.0.0.1:${boundPort}/stage (${screenInfo.deviceName}${screenInfo.isPipStage ? ' · 單螢幕置頂 PiP' : ''})`);
     console.log('═══════════════════════════════════════════════════════════════');
 
     if (!process.env.NO_BROWSER) {
       const browser = findBrowserExe();
       if (browser) {
-        const stageProfileDir = path.join(os.tmpdir(), 'ppt-stage-deck-stage-profile');
         const deskProfileDir = path.join(os.tmpdir(), 'ppt-stage-deck-desk-profile');
-        // 1. 若開機時已存在實體或虛擬第二螢幕 (!screenInfo.primary)，於第二螢幕開啟零雜訊放映艙；
-        //    若為單螢幕啟動，則不遮蓋主螢幕，待使用者點擊「啟用虛擬副螢幕」時自動開啟於新螢幕！
-        if (!screenInfo.primary) {
-          spawn(browser, [
-            `--user-data-dir=${stageProfileDir}`,
-            '--kiosk',
-            `--window-position=${screenInfo.x},${screenInfo.y}`,
-            `--window-size=${screenInfo.width},${screenInfo.height}`,
-            '--disable-session-crashed-bubble',
-            '--autoplay-policy=no-user-gesture-required',
-            '--disable-backgrounding-occluded-windows',
-            '--disable-renderer-backgrounding',
-            '--disable-features=CalculateNativeWinOcclusion',
-            '--no-first-run',
-            '--no-default-browser-check',
-            '--hide-scrollbars',
-            `http://127.0.0.1:${boundPort}/stage`
-          ], { detached: true, stdio: 'ignore' }).unref();
-        }
+        // 1. 雙螢幕時於第二螢幕開啟全螢幕放映艙；單螢幕時自動降級為右下角 16:9 置頂小舞台 (PiP)，絕不蓋滿主螢幕！
+        launchStageWindow();
 
         // 2. 於第一螢幕開啟主控台（預設最大化鋪滿主螢幕，零桌面干擾）
         ensureDeskProfileMicPermission(deskProfileDir, `http://127.0.0.1:${boundPort}`);

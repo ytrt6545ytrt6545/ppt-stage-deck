@@ -1,15 +1,15 @@
 {
   "name": "ppt-stage-deck",
-  "version": "1.0.1",
-  "description": "現場雙軌 PPT (PGM/PVW) 無縫切換與零雜訊影片池導播控場台 (Material LIFF Style)",
+  "version": "1.1.0",
+  "description": "現場雙軌 PPT (PVW/PGM) 無縫切換與零雜訊影片池導播控場台 (Warm Bauhaus Light)",
   "type": "module",
   "main": "server.mjs",
   "scripts": {
     "start": "node server.mjs",
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test --test-isolation=none test/*.test.mjs"
   },
   "dependencies": {
+    "pdfjs-dist": "^6.5.438",
     "ws": "^8.18.0"
   }
 }
-

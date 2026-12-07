@@ -373,15 +373,152 @@ test('[TextDeck-7] 主控台獨立 Profile 麥克風預授權 (ensureDeskProfile
   }
 });
 
-test('[TextDeck-8] 方案 A 本機系統聲音與系統＋麥克風混音錄製硬鎖審查', () => {
+test('[TextDeck-8] 方案 B Windows 原生 WASAPI 一鍵靜默系統錄音與系統＋麥克風混音 API 整合閉環', async () => {
   const projectRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..');
   const indexHtml = fs.readFileSync(path.join(projectRoot, 'public', 'index.html'), 'utf8');
   const appJs = fs.readFileSync(path.join(projectRoot, 'public', 'app.js'), 'utf8');
 
-  assert.ok(indexHtml.includes('value="__system_audio__"'), 'index.html 下拉選單必須提供本機系統聲音選項');
-  assert.ok(indexHtml.includes('value="__system_plus_mic__"'), 'index.html 下拉選單必須提供系統聲音＋麥克風混音選項');
-  assert.ok(appJs.includes('getDisplayMedia') && appJs.includes("systemAudio: 'include'"), 'app.js 必須透過 getDisplayMedia 擷取系統音訊');
-  assert.ok(appJs.includes('createMediaStreamDestination'), 'app.js 必須支援 Web Audio API 系統音＋麥克風即時混音');
-  assert.ok(appJs.includes('未偵測到系統音訊'), 'app.js 必須在未勾選分享系統音訊時給予明確中文防呆提示');
-  assert.ok(appJs.includes('finishActiveRecording') && appJs.includes('recordingCleanup'), 'app.js 必須支援停止共用自動收尾與完整音軌/AudioContext 釋放');
+  assert.ok(indexHtml.includes('value="__system_audio__"'), 'index.html 必須提供本機系統聲音一鍵直錄選項');
+  assert.ok(indexHtml.includes('value="__system_plus_mic__"'), 'index.html 必須提供系統聲音＋麥克風一鍵混音選項');
+  assert.ok(appJs.includes('/api/recordings/system/start') && appJs.includes('/api/recordings/system/stop'), 'app.js 必須串接後端 WASAPI 系統錄音 API');
+  assert.ok(appJs.includes('SYSTEM_REC_LEVEL'), 'app.js 必須接收 WebSocket SYSTEM_REC_LEVEL 更新音量條');
+  assert.equal(appJs.includes('getDisplayMedia'), false, '方案 B 應完全移除繁瑣的 getDisplayMedia 分享彈窗');
+  assert.ok(fs.existsSync(path.join(projectRoot, 'scripts', 'wasapi-loopback-recorder.ps1')), '必須存在原生 WASAPI PowerShell 錄音腳本');
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ppt-stage-wasapi-api-'));
+  const srv = await createPptStageServer({
+    port: 0,
+    mockPpt: true,
+    slidesDir: path.join(tmpRoot, 'slides'),
+    videosDir: path.join(tmpRoot, 'videos'),
+    previewsDir: path.join(tmpRoot, 'previews'),
+    imagesDir: path.join(tmpRoot, 'images'),
+    audiosDir: path.join(tmpRoot, 'audios'),
+    recordingsDir: path.join(tmpRoot, 'recordings'),
+    textsDir: path.join(tmpRoot, 'texts'),
+    keyVisualDir: path.join(tmpRoot, 'key-visual')
+  });
+
+  try {
+    const base = `http://127.0.0.1:${srv.port}`;
+
+    // 1. 啟動系統＋麥克風混音一鍵直錄
+    const startRes = await fetch(`${base}/api/recordings/system/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fileName: '法會系統混音.wav', mode: 'system_plus_mic' })
+    });
+    const startData = await startRes.json();
+    assert.equal(startData.ok, true);
+    assert.equal(startData.status.active, true);
+    assert.equal(startData.status.mode, 'system_plus_mic');
+
+    // 2. 查詢狀態應顯示進行中
+    const statusData = await (await fetch(`${base}/api/recordings/system/status`)).json();
+    assert.equal(statusData.status.active, true);
+
+    // 3. 停止並存檔：驗證 .wav 落地於 recordingsDir、自動出現在 audioPool 且可 HTTP 串流
+    const stopData = await (await fetch(`${base}/api/recordings/system/stop`, { method: 'POST' })).json();
+    assert.equal(stopData.ok, true);
+    assert.equal(stopData.fileName, '法會系統混音.wav');
+    assert.ok(stopData.recording && stopData.recording.isRecording === true);
+    assert.ok(fs.existsSync(path.join(tmpRoot, 'recordings', '法會系統混音.wav')));
+
+    const streamRes = await fetch(`${base}${stopData.recording.url}`);
+    assert.equal(streamRes.status, 200);
+    assert.equal(streamRes.headers.get('content-type'), 'audio/wav');
+  } finally {
+    await srv.close().catch(() => {});
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('[TextDeck-9] 文字速投「📌 設為預設」按鈕（方案 A）：持久化預設樣式跨退場與重啟保留，不污染文字卡清單且不覆蓋既有舊卡', async () => {
+  const projectRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..');
+  const indexHtml = fs.readFileSync(path.join(projectRoot, 'public', 'index.html'), 'utf8');
+  const appJs = fs.readFileSync(path.join(projectRoot, 'public', 'app.js'), 'utf8');
+  assert.ok(indexHtml.includes('id="btnTextSaveDefault"'), 'index.html 文字速投必須提供 btnTextSaveDefault 設為預設按鈕');
+  assert.ok(appJs.includes('/api/texts/default-style'), 'app.js 必須串接 /api/texts/default-style API');
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ppt-stage-text-default-'));
+  const dirs = {
+    slidesDir: path.join(tmpRoot, 'slides'),
+    videosDir: path.join(tmpRoot, 'videos'),
+    previewsDir: path.join(tmpRoot, 'previews'),
+    imagesDir: path.join(tmpRoot, 'images'),
+    audiosDir: path.join(tmpRoot, 'audios'),
+    recordingsDir: path.join(tmpRoot, 'recordings'),
+    textsDir: path.join(tmpRoot, 'texts'),
+    keyVisualDir: path.join(tmpRoot, 'key-visual')
+  };
+
+  const srv1 = await createPptStageServer({ port: 0, mockPpt: true, ...dirs });
+  try {
+    const base1 = `http://127.0.0.1:${srv1.port}`;
+
+    // 1. 先存一張舊文字卡（字級 52、靠左、dark）
+    await fetch(`${base1}/api/texts/save`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'existing-card',
+        title: '既有文字卡',
+        text: '保持原樣不被覆蓋。',
+        fontSize: 52,
+        align: 'left',
+        theme: 'dark'
+      })
+    });
+
+    // 2. 按下「📌 設為預設」儲存新預設樣式（字級 78、版寬 90%、行距 1.8、暖黃護眼、置中、換行斷句）
+    const defRes = await fetch(`${base1}/api/texts/default-style`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        fontSize: 78,
+        contentWidthPct: 90,
+        lineHeight: 1.8,
+        theme: 'warm',
+        align: 'center',
+        splitMode: 'newline',
+        displayMode: 'focus'
+      })
+    }).then((r) => r.json());
+    assert.equal(defRes.ok, true);
+    assert.equal(defRes.defaultStyle.fontSize, 78);
+    assert.equal(defRes.defaultStyle.contentWidthPct, 90);
+    assert.equal(defRes.defaultStyle.lineHeight, 1.8);
+    assert.equal(defRes.defaultStyle.theme, 'warm');
+    assert.equal(defRes.defaultStyle.align, 'center');
+    assert.equal(defRes.defaultStyle.splitMode, 'newline');
+    assert.equal(defRes.defaultStyle.displayMode, 'focus');
+
+    // _default-style.json 絕不可被當成一般文字卡掃進 textPool
+    assert.equal(defRes.state.textPool.length, 1);
+    assert.equal(defRes.state.textPool[0].id, 'existing-card');
+    assert.equal(defRes.state.textPool[0].fontSize, 52, '方案 A：舊文字卡樣式保持不動');
+
+    // 3. 觸發正常退出清理 (/api/shutdown?noExit=1)
+    await fetch(`${base1}/api/shutdown?noExit=1`, { method: 'POST' });
+  } finally {
+    await srv1.close().catch(() => {});
+  }
+
+  // 4. 重啟軟體：驗證預設樣式完整從硬碟載入回 state.textDefaultStyle 且未混入 textPool
+  const srv2 = await createPptStageServer({ port: 0, mockPpt: true, ...dirs });
+  try {
+    const base2 = `http://127.0.0.1:${srv2.port}`;
+    const stData = await (await fetch(`${base2}/api/state`)).json();
+    assert.equal(stData.state.textDefaultStyle?.fontSize, 78);
+    assert.equal(stData.state.textDefaultStyle?.contentWidthPct, 90);
+    assert.equal(stData.state.textDefaultStyle?.lineHeight, 1.8);
+    assert.equal(stData.state.textDefaultStyle?.theme, 'warm');
+    assert.equal(stData.state.textDefaultStyle?.align, 'center');
+    assert.equal(stData.state.textDefaultStyle?.splitMode, 'newline');
+    assert.equal(stData.state.textPool.length, 1);
+    assert.equal(stData.state.textPool[0].fontSize, 52);
+  } finally {
+    await srv2.close().catch(() => {});
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });

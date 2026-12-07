@@ -5,7 +5,8 @@
 
 import fs from 'fs';
 import path from 'path';
-import { normalizeTextDeckPayload } from './text-deck-logic.mjs';
+import { normalizeTextDeckPayload, normalizeTextDeckDefaultStyle } from './text-deck-logic.mjs';
+import { resolveDocTypeByExt, resolveDefaultDocViewMode } from './doc-deck-logic.mjs';
 
 const VIDEO_LABELS = {
   'prep.mp4': '前行緣念 (聖號/開經偈/皈依發心)',
@@ -23,8 +24,9 @@ function sanitizeSafeId(rawId, fallbackPrefix = 'item') {
 }
 
 export class MediaPoolManager {
-  constructor({ slidesDir, videosDir, previewsDir, imagesDir, audiosDir, recordingsDir, textsDir }) {
+  constructor({ slidesDir, docsDir, videosDir, previewsDir, imagesDir, audiosDir, recordingsDir, textsDir }) {
     this.slidesDir = slidesDir;
+    this.docsDir = docsDir || path.join(path.dirname(slidesDir), 'docs');
     this.videosDir = videosDir;
     this.previewsDir = previewsDir;
     this.imagesDir = imagesDir || path.join(path.dirname(slidesDir), 'images');
@@ -35,7 +37,7 @@ export class MediaPoolManager {
   }
 
   ensureDirs() {
-    for (const dir of [this.slidesDir, this.videosDir, this.previewsDir, this.imagesDir, this.audiosDir, this.recordingsDir, this.textsDir]) {
+    for (const dir of [this.slidesDir, this.docsDir, this.videosDir, this.previewsDir, this.imagesDir, this.audiosDir, this.recordingsDir, this.textsDir]) {
       if (dir && !fs.existsSync(dir)) {
         fs.mkdirSync(dir, { recursive: true });
       }
@@ -48,6 +50,7 @@ export class MediaPoolManager {
   purgeAllAssets(extraDirs = []) {
     const targetDirs = [
       this.slidesDir,
+      this.docsDir,
       this.videosDir,
       this.previewsDir,
       this.imagesDir,
@@ -114,6 +117,74 @@ export class MediaPoolManager {
         sizeKB: Math.round(stat.size / 1024),
         slideCount,
         slides
+      };
+    });
+  }
+
+  scanDocs(docMetaMap = {}) {
+    this.ensureDirs();
+    if (!this.docsDir || !fs.existsSync(this.docsDir)) return [];
+    const files = fs.readdirSync(this.docsDir)
+      .filter((f) => /\.(pdf|docx|doc)$/i.test(f) && !f.startsWith('~$'))
+      .sort((a, b) => a.localeCompare(b, 'zh-Hant-TW'));
+
+    return files.map((fileName) => {
+      const docType = resolveDocTypeByExt(fileName) || 'pdf';
+      const rawBase = fileName.replace(/\.(pdf|docx|doc)$/i, '');
+      const id = `${docType}_${rawBase}`;
+      const fullPath = path.join(this.docsDir, fileName);
+      const stat = fs.statSync(fullPath);
+      const previewDeckDir = path.join(this.previewsDir, id);
+
+      let diskMeta = {};
+      const metaFile = path.join(previewDeckDir, '_doc-meta.json');
+      if (fs.existsSync(metaFile)) {
+        try {
+          diskMeta = JSON.parse(fs.readFileSync(metaFile, 'utf8')) || {};
+        } catch {}
+      }
+      const meta = { ...diskMeta, ...(docMetaMap[id] || docMetaMap[fileName] || {}) };
+
+      let exportedCount = 0;
+      if (fs.existsSync(previewDeckDir)) {
+        exportedCount = fs.readdirSync(previewDeckDir).filter((f) => /^slide-\d+\.png$/i.test(f)).length;
+      }
+
+      const rawPageCount = Number(meta.pageCount || meta.slideCount || exportedCount || 1);
+      const slideCount = Math.max(1, Number.isFinite(rawPageCount) ? Math.trunc(rawPageCount) : 1);
+      const metaPages = Array.isArray(meta.pages) ? meta.pages : [];
+      const slides = [];
+      for (let i = 1; i <= slideCount; i++) {
+        const pMeta = metaPages[i - 1] || {};
+        const pw = Number.isFinite(Number(pMeta.width)) && Number(pMeta.width) > 0 ? Number(pMeta.width) : 595.28;
+        const ph = Number.isFinite(Number(pMeta.height)) && Number(pMeta.height) > 0 ? Number(pMeta.height) : 841.89;
+        slides.push({
+          index: i,
+          width: pw,
+          height: ph,
+          clickCount: 0,
+          previewUrl: `/previews/${encodeURIComponent(id)}/slide-${i}.png`
+        });
+      }
+      const firstPage = slides[0] || { width: 595.28, height: 841.89 };
+      const defaultViewMode = meta.defaultViewMode || resolveDefaultDocViewMode(firstPage.width, firstPage.height);
+      const pdfUrl = docType === 'pdf'
+        ? `/docs/${encodeURIComponent(fileName)}`
+        : `/previews/${encodeURIComponent(id)}/${['document', 'pdf'].join('.')}`;
+
+      return {
+        id,
+        type: docType,
+        fileName,
+        title: meta.title || rawBase.replace(/[-_]/g, ' '),
+        fullPath,
+        sizeKB: Math.max(1, Math.round(stat.size / 1024)),
+        slideCount,
+        slides,
+        pdfUrl,
+        defaultViewMode,
+        isRendering: Boolean(meta.isRendering),
+        renderedUpTo: Number.isFinite(Number(meta.renderedUpTo)) ? Math.trunc(Number(meta.renderedUpTo)) : exportedCount
       };
     });
   }
@@ -230,7 +301,7 @@ export class MediaPoolManager {
     this.ensureDirs();
     if (!this.textsDir || !fs.existsSync(this.textsDir)) return [];
     const files = fs.readdirSync(this.textsDir)
-      .filter((f) => /\.json$/i.test(f))
+      .filter((f) => /\.json$/i.test(f) && !f.startsWith('_'))
       .sort((a, b) => a.localeCompare(b, 'zh-Hant-TW'));
 
     const items = [];
@@ -272,6 +343,34 @@ export class MediaPoolManager {
     }
     fs.writeFileSync(fullPath, JSON.stringify(normalized, null, 2), 'utf8');
     return { ...normalized, fileName, deletable: true };
+  }
+
+  loadTextDefaultStyle() {
+    this.ensureDirs();
+    if (!this.textsDir) return null;
+    const defPath = path.join(this.textsDir, '_default-style.json');
+    try {
+      if (!fs.existsSync(defPath)) return null;
+      const raw = JSON.parse(fs.readFileSync(defPath, 'utf8'));
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+      return {
+        ...normalizeTextDeckDefaultStyle(raw),
+        updatedAt: Number.isFinite(Number(raw.updatedAt)) ? Number(raw.updatedAt) : Date.now()
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  saveTextDefaultStyle(rawStyle = {}) {
+    this.ensureDirs();
+    const prev = this.loadTextDefaultStyle() || undefined;
+    const saved = normalizeTextDeckDefaultStyle(rawStyle, prev);
+    const defPath = path.join(this.textsDir, '_default-style.json');
+    const tmpPath = `${defPath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(saved, null, 2), 'utf8');
+    fs.renameSync(tmpPath, defPath);
+    return saved;
   }
 
   deleteTextDeck(id) {

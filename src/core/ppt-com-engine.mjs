@@ -6,6 +6,12 @@
 import { spawn } from 'child_process';
 import path from 'path';
 import readline from 'readline';
+import { resolveEffectiveStageScreen } from './virtual-display-logic.mjs';
+
+function toSafeInt(val, fallback) {
+  const n = Number(val);
+  return Number.isFinite(n) ? Math.trunc(n) : fallback;
+}
 
 export class PptComEngine {
   constructor({ workerScriptPath, mockMode = false, targetDisplay = process.env.TARGET_DISPLAY || '' } = {}) {
@@ -13,6 +19,8 @@ export class PptComEngine {
     this.mockMode = mockMode;
     this.targetDisplay = targetDisplay;
     this.proc = null;
+    this.rl = null;
+    this.stopped = false;
     this.reqSeq = 0;
     this.pending = new Map();
     this.screenInfo = {
@@ -24,10 +32,13 @@ export class PptComEngine {
       height: 1080
     };
     this.readyPromise = null;
+    this.mockHotspots = [];
+    this.clickHistory = [];
+    this.pipVisible = true;
   }
 
   async start() {
-    if (this.mockMode) {
+    if (this.mockMode || this.stopped) {
       return this.screenInfo;
     }
     if (this.readyPromise) return this.readyPromise;
@@ -54,6 +65,7 @@ export class PptComEngine {
       });
 
       const rl = readline.createInterface({ input: this.proc.stdout });
+      this.rl = rl;
       rl.on('line', (line) => {
         const trimmed = line.trim();
         if (!trimmed.startsWith('PPT_RES:')) return;
@@ -93,6 +105,9 @@ export class PptComEngine {
     if (this.mockMode) {
       return { ok: true, mock: true, cmd, payload };
     }
+    if (this.stopped && cmd !== 'SHUTDOWN') {
+      return { ok: false, error: 'PptComEngine already shut down' };
+    }
     await this.start();
     if (!this.proc || !this.proc.stdin.writable) {
       return { ok: false, error: 'PowerPoint worker not writable' };
@@ -125,12 +140,71 @@ export class PptComEngine {
     return this.sendCommand('SCAN_AND_EXPORT', { slidesDir, previewsDir }, 90000);
   }
 
-  async setSlots({ pgmDeckId, pvwDeckId, stageMode = 'ppt' }) {
-    return this.sendCommand('SET_SLOTS', { pgmDeckId, pvwDeckId, stageMode });
+  async setSlots({ pgmDeckId, pvwDeckId, stageMode = 'ppt', pgmSlide = null, pvwSlide = null }) {
+    return this.sendCommand('SET_SLOTS', { pgmDeckId, pvwDeckId, stageMode, pgmSlide, pvwSlide });
   }
 
   async stepSlot({ slot = 'pgm', deckId = null, direction = 'next', slide = null }) {
     return this.sendCommand('STEP_SLOT', { slot, deckId, direction, slide });
+  }
+
+  async clickSlot({ slot = 'pvw', deckId = null, normX = 0.5, normY = 0.5, currentSlide = null }) {
+    const safeSlot = slot === 'pgm' ? 'pgm' : 'pvw';
+    const nx = Math.min(1, Math.max(0, Number(normX) || 0));
+    const ny = Math.min(1, Math.max(0, Number(normY) || 0));
+    this.clickHistory.push({ slot: safeSlot, deckId, normX: nx, normY: ny, currentSlide, at: Date.now() });
+    if (this.clickHistory.length > 100) this.clickHistory.shift();
+
+    if (this.mockMode) {
+      const matched = (this.mockHotspots || []).find((h) => (
+        (!h.deckId || h.deckId === deckId) &&
+        nx >= Number(h.xMin ?? 0) &&
+        nx <= Number(h.xMax ?? 1) &&
+        ny >= Number(h.yMin ?? 0) &&
+        ny <= Number(h.yMax ?? 1)
+      ));
+      if (!matched) {
+        return {
+          ok: true,
+          mock: true,
+          slot: safeSlot,
+          hit: false,
+          kind: 'blank',
+          targetSlide: 0,
+          runtime: null
+        };
+      }
+      const isMacro = matched.kind === 'run_macro';
+      const targetSlide = isMacro
+        ? Math.max(1, toSafeInt(currentSlide, 1))
+        : Math.max(1, toSafeInt(matched.targetSlide, 1));
+      return {
+        ok: true,
+        mock: true,
+        slot: safeSlot,
+        hit: true,
+        kind: matched.kind || 'hyperlink',
+        macroName: matched.macroName || '',
+        targetSlide,
+        runtime: {
+          deckId,
+          currentSlide: targetSlide,
+          clickIndex: isMacro ? 0 : Math.max(0, toSafeInt(matched.clickIndex, 0)),
+          macroActive: isMacro ? true : Boolean(matched.macroActive),
+          livePreviewUrl: isMacro ? (matched.livePreviewUrl || null) : undefined
+        }
+      };
+    }
+
+    return this.sendCommand('CLICK_SLOT', { slot: safeSlot, deckId, normX: nx, normY: ny, currentSlide });
+  }
+
+  async captureSlotLive({ slot = 'pvw', deckId = null } = {}) {
+    const safeSlot = slot === 'pgm' ? 'pgm' : 'pvw';
+    if (this.mockMode) {
+      return { ok: true, mock: true, slot: safeSlot, runtime: null };
+    }
+    return this.sendCommand('CAPTURE_SLOT_LIVE', { slot: safeSlot, deckId });
   }
 
   async cutSwap() {
@@ -139,6 +213,60 @@ export class PptComEngine {
 
   async setStageMode(mode) {
     return this.sendCommand('SET_STAGE_MODE', { mode });
+  }
+
+  async refreshScreen(fallbackScreen = null) {
+    if (this.mockMode) {
+      if (fallbackScreen && typeof fallbackScreen === 'object') {
+        this.screenInfo = resolveEffectiveStageScreen(
+          { ...this.screenInfo, ...fallbackScreen },
+          { pipVisible: this.pipVisible }
+        );
+      } else {
+        this.screenInfo = resolveEffectiveStageScreen(this.screenInfo, { pipVisible: this.pipVisible });
+      }
+      return { ok: true, screen: this.screenInfo };
+    }
+    const res = await this.sendCommand('REFRESH_SCREEN', {}, 10000);
+    if (res && res.ok && res.screen) {
+      this.screenInfo = resolveEffectiveStageScreen(res.screen, { pipVisible: this.pipVisible });
+    } else if (fallbackScreen && typeof fallbackScreen === 'object') {
+      this.screenInfo = resolveEffectiveStageScreen(
+        { ...this.screenInfo, ...fallbackScreen },
+        { pipVisible: this.pipVisible }
+      );
+    }
+    return { ok: Boolean(res?.ok), screen: this.screenInfo };
+  }
+
+  async setPipVisibility(visible = true) {
+    this.pipVisible = Boolean(visible);
+    if (this.mockMode) {
+      this.screenInfo = resolveEffectiveStageScreen(this.screenInfo, { pipVisible: this.pipVisible });
+      return { ok: true, mock: true, pipVisible: this.pipVisible, screen: this.screenInfo };
+    }
+    const res = await this.sendCommand('SET_PIP_VISIBILITY', { visible: this.pipVisible }, 10000);
+    if (res && res.ok && res.screen) {
+      this.screenInfo = resolveEffectiveStageScreen(res.screen, { pipVisible: this.pipVisible });
+    }
+    return { ok: Boolean(res?.ok), pipVisible: this.pipVisible, screen: this.screenInfo };
+  }
+
+  async probeTopology() {
+    if (this.mockMode) {
+      return {
+        ok: true,
+        mock: true,
+        monitorCount: this.screenInfo?.primary ? 1 : 2,
+        screen: this.screenInfo
+      };
+    }
+    const res = await this.sendCommand('PROBE_TOPOLOGY', {}, 5000);
+    if (res && res.ok && res.screen) {
+      const normalized = resolveEffectiveStageScreen(res.screen, { pipVisible: this.pipVisible });
+      return { ok: true, monitorCount: Number(res.monitorCount) || 1, screen: normalized };
+    }
+    return { ok: false, monitorCount: 1, screen: this.screenInfo };
   }
 
   async captureStage(outputPath) {
@@ -182,14 +310,31 @@ export class PptComEngine {
     return this.sendCommand('RELOAD_DECK', { deckId, filePath, previewsDir }, 45000);
   }
 
+  async exportDeckAlphaSlides({ deckId, filePath, previewsDir }) {
+    if (this.mockMode) {
+      return { ok: true, mock: true, deckId, slideCount: 0 };
+    }
+    return this.sendCommand('EXPORT_ALPHA_SLIDES', { deckId, filePath, previewsDir }, 45000);
+  }
+
   async shutdown() {
+    this.stopped = true;
     if (this.mockMode || !this.proc) return;
     try {
       await this.sendCommand('SHUTDOWN', {}, 3000);
     } catch {}
     try {
-      this.proc.kill();
+      this.rl?.close();
     } catch {}
+    try {
+      this.proc?.stdin?.destroy();
+      this.proc?.stdout?.destroy();
+      this.proc?.stderr?.destroy();
+    } catch {}
+    try {
+      this.proc?.kill();
+    } catch {}
+    this.rl = null;
     this.proc = null;
     this.readyPromise = null;
   }

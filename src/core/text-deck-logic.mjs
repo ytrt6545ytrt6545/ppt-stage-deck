@@ -385,3 +385,35 @@ export function normalizeTextDeckPayload(raw = {}) {
     updatedAt: Number.isFinite(Number(safe.updatedAt)) ? Number(safe.updatedAt) : Date.now()
   };
 }
+
+/**
+ * 正規化「文字速投」永久預設樣式（字級、版寬、行距、配色、對齊、斷句與音檔顯示模式）
+ */
+export function normalizeTextDeckDefaultStyle(raw = {}, fallback = DEFAULT_TEXT_DECK_CONFIG) {
+  const base = fallback && typeof fallback === 'object' ? fallback : DEFAULT_TEXT_DECK_CONFIG;
+  const safe = raw && typeof raw === 'object' ? raw : {};
+  const fontSize = clampNumber(safe.fontSize, 24, 120, clampNumber(base.fontSize, 24, 120, DEFAULT_TEXT_DECK_CONFIG.fontSize));
+  const contentWidthPct = clampNumber(safe.contentWidthPct, 45, 96, clampNumber(base.contentWidthPct, 45, 96, DEFAULT_TEXT_DECK_CONFIG.contentWidthPct));
+  const lineHeight = Math.round(clampNumber(safe.lineHeight, 1.2, 2.2, clampNumber(base.lineHeight, 1.2, 2.2, DEFAULT_TEXT_DECK_CONFIG.lineHeight)) * 100) / 100;
+  const align = safe.align === 'center' ? 'center' : (safe.align === 'left' ? 'left' : (base.align === 'center' ? 'center' : 'left'));
+  const theme = TEXT_THEMES[safe.theme] ? safe.theme : (TEXT_THEMES[base.theme] ? base.theme : DEFAULT_TEXT_DECK_CONFIG.theme);
+  const splitMode = safe.splitMode === 'newline'
+    ? 'newline'
+    : (safe.splitMode === 'punctuation' ? 'punctuation' : (base.splitMode === 'newline' ? 'newline' : 'punctuation'));
+  const displayMode = safe.displayMode === 'focus'
+    ? 'focus'
+    : (safe.displayMode === 'page' ? 'page' : (base.displayMode === 'focus' ? 'focus' : 'page'));
+  const focusBoxOffsetPct = clampNumber(safe.focusBoxOffsetPct, 0, 40, clampNumber(base.focusBoxOffsetPct, 0, 40, DEFAULT_TEXT_DECK_CONFIG.focusBoxOffsetPct));
+
+  return {
+    fontSize,
+    contentWidthPct,
+    lineHeight,
+    align,
+    theme,
+    splitMode,
+    displayMode,
+    focusBoxOffsetPct,
+    updatedAt: Date.now()
+  };
+}

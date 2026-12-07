@@ -259,6 +259,8 @@ class AmrtfBrowserSlot {
     this.lastFrameBuffer = null;
     this.lastFrameUpdatedAt = 0;
     this.isWindowVisible = false;
+    this.stageActive = false;
+    this._windowModeIsPip = null;
     this._loadToken = 0;
 
     this.state = createInitialSlotState(slotName, defaultStyle);
@@ -661,6 +663,8 @@ class AmrtfBrowserSlot {
       this.state.screenConnected = false;
       this.state.isPlaying = false;
       this.isWindowVisible = false;
+      this.stageActive = false;
+      this._windowModeIsPip = null;
       this._stopPolling();
       this._emitState();
     });
@@ -672,13 +676,14 @@ class AmrtfBrowserSlot {
     if (this.headless || this.mockMode || process.platform !== 'win32' || !this.chromeProc || !this.chromeProc.pid) {
       return Promise.resolve();
     }
-    const { x = 0, y = 0, width = 1920, height = 1080 } = this.stageBounds || {};
+    const { x = 0, y = 0, width = 1920, height = 1080, isPipStage = false } = this.stageBounds || {};
     const targetPid = Number(this.chromeProc.pid);
     const modeFlag = mode === 'topmost' ? 2 : mode ? 1 : 0;
-    const safeX = Math.round(x + Math.min(80, width * 0.05));
-    const safeY = Math.round(y + Math.min(80, height * 0.05));
-    const safeW = Math.round(Math.min(1280, width * 0.8));
-    const safeH = Math.round(Math.min(720, height * 0.8));
+    const safeX = isPipStage ? Math.round(x) : Math.round(x + Math.min(80, width * 0.05));
+    const safeY = isPipStage ? Math.round(y) : Math.round(y + Math.min(80, height * 0.05));
+    const safeW = isPipStage ? Math.round(width) : Math.round(Math.min(1280, width * 0.8));
+    const safeH = isPipStage ? Math.round(height) : Math.round(Math.min(720, height * 0.8));
+    const pipExactFlag = isPipStage ? 1 : 0;
     const profPattern = `*${this.profileDir.replace(/'/g, "''")}*`;
     const psScript = `
 Add-Type @"
@@ -702,7 +707,7 @@ public class AmrtfWin32 {
   public const uint SWP_SHOWWINDOW = 0x0040;
   public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
   public static readonly IntPtr HWND_NOTOPMOST = new IntPtr(-2);
-  public static void Apply(HashSet<uint> pids, int show, int x, int y, int w, int h) {
+  public static void Apply(HashSet<uint> pids, int show, int x, int y, int w, int h, int pipExact) {
     try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch {}
     EnumWindows(delegate(IntPtr hwnd, IntPtr l) {
       uint pid = 0;
@@ -716,7 +721,11 @@ public class AmrtfWin32 {
         ShowWindow(hwnd, 9);
         SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW | SWP_NOACTIVATE);
       } else if (show == 2) {
-        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+        if (pipExact == 1) {
+          SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+        } else {
+          SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+        }
       } else {
         SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         ShowWindow(hwnd, 6);
@@ -733,7 +742,7 @@ try {
     $_.ParentProcessId -eq ${targetPid} -or ($_.CommandLine -and $_.CommandLine -like '${profPattern}')
   } | ForEach-Object { [void]$pids.Add([uint32]$_.ProcessId) }
 } catch {}
-[AmrtfWin32]::Apply($pids, ${modeFlag}, ${safeX}, ${safeY}, ${safeW}, ${safeH})
+[AmrtfWin32]::Apply($pids, ${modeFlag}, ${safeX}, ${safeY}, ${safeW}, ${safeH}, ${pipExactFlag})
 `;
     return new Promise((resolve) => {
       try {
@@ -752,38 +761,53 @@ try {
 
   async _setWindowVisibility(show) {
     if (this.headless || this.mockMode) return;
+    this.stageActive = Boolean(show);
+    const isPip = Boolean(this.stageBounds?.isPipStage);
+    const pipVis = this.stageBounds?.pipVisible !== false;
+    const shouldShow = Boolean(show) && (!isPip || pipVis);
     const wasVisible = this.isWindowVisible;
-    this.isWindowVisible = Boolean(show);
+    const sameMode = this._windowModeIsPip === isPip;
+    this.isWindowVisible = shouldShow;
+    this._windowModeIsPip = isPip;
     const targetParams = this.activeTargetId ? { targetId: this.activeTargetId } : {};
-    if (show) {
-      // 若視窗早已置頂全螢幕顯示中（例如 A ⇄ B 分頁瞬切），免重走 Win32 閃爍流程，直接極速完成！
-      if (wasVisible) {
-        await this._sendCdp('Page.bringToFront').catch(() => { });
+    if (shouldShow) {
+      // 若視窗早已在同模式下置頂顯示中（例如 A ⇄ B 分頁瞬切），免重走 Win32 閃爍流程
+      if (wasVisible && sameMode) {
+        if (!isPip) {
+          await this._sendCdp('Page.bringToFront').catch(() => { });
+        } else {
+          await this._applyWin32Bounds('topmost');
+        }
         return;
       }
+      const { x = 0, y = 0, width = 1920, height = 1080 } = this.stageBounds || {};
       try {
         const winInfo = await this._sendCdp('Browser.getWindowForTarget', targetParams, null).catch(() => null);
         if (winInfo && winInfo.windowId !== undefined) {
           await this._sendCdp('Browser.setWindowBounds', {
             windowId: winInfo.windowId,
-            bounds: { windowState: 'normal' }
+            bounds: isPip
+              ? { left: Math.round(x), top: Math.round(y), width: Math.round(width), height: Math.round(height), windowState: 'normal' }
+              : { windowState: 'normal' }
           }, null).catch(() => { });
           await new Promise((r) => setTimeout(r, 80));
         }
       } catch { }
       await this._applyWin32Bounds(true);
       await new Promise((r) => setTimeout(r, 80));
-      try {
-        const winInfo = await this._sendCdp('Browser.getWindowForTarget', targetParams, null).catch(() => null);
-        if (winInfo && winInfo.windowId !== undefined) {
-          await this._sendCdp('Browser.setWindowBounds', {
-            windowId: winInfo.windowId,
-            bounds: { windowState: 'fullscreen' }
-          }, null).catch(() => { });
-          await this._sendCdp('Page.bringToFront').catch(() => { });
-          await new Promise((r) => setTimeout(r, 80));
-        }
-      } catch { }
+      if (!isPip) {
+        try {
+          const winInfo = await this._sendCdp('Browser.getWindowForTarget', targetParams, null).catch(() => null);
+          if (winInfo && winInfo.windowId !== undefined) {
+            await this._sendCdp('Browser.setWindowBounds', {
+              windowId: winInfo.windowId,
+              bounds: { windowState: 'fullscreen' }
+            }, null).catch(() => { });
+            await this._sendCdp('Page.bringToFront').catch(() => { });
+            await new Promise((r) => setTimeout(r, 80));
+          }
+        } catch { }
+      }
       await this._applyWin32Bounds('topmost');
     } else {
       try {
@@ -2259,6 +2283,8 @@ try {
     this.state.screenConnected = false;
     this.state.isPlaying = false;
     this.isWindowVisible = false;
+    this.stageActive = false;
+    this._windowModeIsPip = null;
     this._emitState();
   }
 }
@@ -2335,12 +2361,8 @@ export class AmrtfNativeController {
     this.stageBounds = { ...this.stageBounds, ...newBounds };
     if (this.pgm) {
       this.pgm.stageBounds = { ...this.stageBounds };
-      if (this.pgm.isWindowVisible) {
-        if (newBounds.primary) {
-          await this.pgm.hideStageWindow();
-        } else {
-          await this.pgm._applyWin32Bounds('topmost');
-        }
+      if (this.pgm.stageActive || this.pgm.isWindowVisible) {
+        await this.pgm._setWindowVisibility(true);
       }
     }
   }

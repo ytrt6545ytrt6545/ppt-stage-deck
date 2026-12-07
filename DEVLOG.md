@@ -1,5 +1,44 @@
 # PPT Stage Deck - 開發與踩坑日誌 (DEVLOG)
 
+## [v1.3.4] - 2026-12-07 (單螢幕防全屏蓋死「做法 A2：置頂子母小舞台 ＋ 頂欄一鍵顯隱」落地 ＋ 方案 4 無線導播台藍圖立案 · `npm test` 108/108 實測全綠)
+### 問題症狀與根本原因
+1. **單螢幕無延伸螢幕時全屏蓋死無法操作**：
+   - 當單機未接實體第二螢幕且未啟用虛擬副螢幕時，[ppt-com-worker.ps1](file:///d:/AI-made/projects/ppt-stage-deck/scripts/ppt-com-worker.ps1)、[overlay-stage-worker.ps1](file:///d:/AI-made/projects/ppt-stage-deck/scripts/overlay-stage-worker.ps1)、[amrtf-native-controller.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/amrtf-native-controller.mjs) 與 [web-stage-controller.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/web-stage-controller.mjs) 會 Fallback 將主螢幕完整解析度當作舞台並設為 `HWND_TOPMOST` / CDP `fullscreen`，瞬間蓋死主控台。
+2. **踩坑紀錄：單螢幕 PiP 跳過 `$entry.ssw.Activate()` 導致 PowerPoint 頁內動畫畫面凍結**：
+   - 單螢幕下將原生 PowerPoint `SlideShowWindow` (`screenClass`) 縮為右下角 `16:9` 小視窗並嘗試完全跳過 `$entry.ssw.Activate()` 時，當 Chrome 主控台位於前景，`View.Next()` 雖會推進 `ClickIndex = 1` 但不會視覺重繪頁內動畫（`PrintWindow` 像素取樣維持 `1428` 不變）；在 `Place-SlideShowOnTargetScreen` 補回 `$entry.ssw.Activate()` 並由 `Restore-ControllerFocus` 毫秒級歸還主控台焦點後，動畫立即正常渲染（`1428 ➔ 1932`）。
+
+### 實作摘要與驗證
+1. **0-DOM 單螢幕 PiP 幾何與四態 UI 模型 ([virtual-display-logic.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/virtual-display-logic.mjs))**：
+   - 新增 `computeSingleScreenPipBounds`、`resolveEffectiveStageScreen` 與 `buildStagePipToggleUiModel`，單螢幕自動換算工作區右下角 `16:9` 置頂小窗（`1920×1080` 下為 `560×315`，避開底部工作列）。
+2. **四大舞台視窗統一收斂 ＋ 原生 PPT 螢幕外熱停泊 ([ppt-com-worker.ps1](file:///d:/AI-made/projects/ppt-stage-deck/scripts/ppt-com-worker.ps1)、[overlay-stage-worker.ps1](file:///d:/AI-made/projects/ppt-stage-deck/scripts/overlay-stage-worker.ps1)、[amrtf-native-controller.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/amrtf-native-controller.mjs)、[web-stage-controller.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/web-stage-controller.mjs))**：
+   - 獨立 `/stage?standalone=1&pip=1` 改以 `--app=` 小視窗啟動（停用 `--kiosk`），並支援按 `Esc` 一鍵收起；PowerPoint、DSK 透明疊加、大慈恩手抄稿與廣論網頁舞台於單螢幕下全部精準對齊右下角 PiP 矩形（停用 CDP `fullscreen`）。
+   - 隱藏小舞台時，原生 PPT 呼叫 `Park-SlideShowOffScreen` 停泊於 `-20000,-20000`，保留頁內動畫與即時 `PrintWindow` 預覽縮圖不中斷，主螢幕 100% 零遮擋。
+3. **頂欄一鍵顯隱按鈕、熱插拔偵測與方案 4 藍圖 ([server.mjs](file:///d:/AI-made/projects/ppt-stage-deck/server.mjs)、[index.html](file:///d:/AI-made/projects/ppt-stage-deck/public/index.html)、[app.js](file:///d:/AI-made/projects/ppt-stage-deck/public/app.js)、[styles.css](file:///d:/AI-made/projects/ppt-stage-deck/public/styles.css)、[wireless-remote-deck-roadmap.md](file:///d:/AI-made/projects/ppt-stage-deck/docs/specs/wireless-remote-deck-roadmap.md))**：
+   - 實裝 `/api/stage-pip/status`、`/api/stage-pip/toggle`、`STAGE_PIP_UPDATE` 廣播與 4 秒實體螢幕插拔輪詢；頂欄新增 `[🗗 隱藏小舞台 / 🗗 顯示小舞台]` 切換鈕及 `<= 1380px` 窄寬零溢位保護。
+   - 建立方案 4「手機／平板無線導播台（Pocket Deck / iPad 副控艙）」未來擴充藍圖並寫入專案藍圖。
+4. **驗證與截圖存證 ([single-screen-pip.test.mjs](file:///d:/AI-made/projects/ppt-stage-deck/test/single-screen-pip.test.mjs))**：
+   - 親眼檢視 [e2e-single-screen-pip-shown.png](file:///d:/AI-made/projects/ppt-stage-deck/artifacts/e2e-single-screen-pip-shown.png)、[e2e-single-screen-pip-hidden.png](file:///d:/AI-made/projects/ppt-stage-deck/artifacts/e2e-single-screen-pip-hidden.png) 與 [e2e-single-screen-pip-stage.png](file:///d:/AI-made/projects/ppt-stage-deck/artifacts/e2e-single-screen-pip-stage.png)；
+   - `lint-defensive-guard.mjs` 通過（0 缺失）；全專案唯一合法裁判 `npm test` 執行 108 項：**108 項通過、0 項失敗、0 項跳過**（Exit Code `0`）。
+
+## [v1.3.3] - 2026-12-07 (消除「時間與日期疊加」CUT 後閃爍 2 次 ＋ 打通「流程隊列直接拖入 6 宮格快捷盤」智慧去重綁定 · `npm test` 104/104 實測全綠)
+### 問題症狀與根本原因
+1. **時間／日期疊加於 CUT 後閃爍 2 次**：
+   - **主控台監看框連閃**：`v1.0.46` 引入 `stateRev` 與雙段廣播時，`/api/action` 回應額外將 `stateRev + 1` 且每次均觸發 `renderOverlayMonitorCanvas` 執行 `layer.innerHTML = ''` 砍掉重建節點。
+   - **延伸大螢幕閃 2 次**：雙 PPT `CUT_SWAP` 時，[ppt-com-worker.ps1](file:///d:/AI-made/projects/ppt-stage-deck/scripts/ppt-com-worker.ps1) 先做一次 `Sync-WindowZOrder` 搶走 `HWND_TOPMOST`，[server.mjs](file:///d:/AI-made/projects/ppt-stage-deck/server.mjs) 又額外再呼叫一次 `pptEngine.setStageMode('ppt')` 二度搶頂蓋住疊加視窗；加上 [overlay-stage-worker.ps1](file:///d:/AI-made/projects/ppt-stage-deck/scripts/overlay-stage-worker.ps1) 每 `250ms` 都 `Children.Clear()` 拆建外框與陰影並重呼 `ShowWindow`。
+2. **流程隊列卡片無法拖入左下 6 宮格快捷盤**：
+   - 左上流程卡片起拖設定 `effectAllowed = 'move'`，而左下快捷盤要求 `dropEffect = 'copy'`，在瀏覽器 HTML5 Drag & Drop 規範中兩者互斥導致拖放被物理攔截（禁止符號）。
+
+### 實作摘要與驗證
+1. **大螢幕原位改字 ＋ 零重繪置頂守護 ([overlay-stage-worker.ps1](file:///d:/AI-made/projects/ppt-stage-deck/scripts/overlay-stage-worker.ps1)、[overlay-stage-engine.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/overlay-stage-engine.mjs)、[ppt-com-worker.ps1](file:///d:/AI-made/projects/ppt-stage-deck/scripts/ppt-com-worker.ps1)、[server.mjs](file:///d:/AI-made/projects/ppt-stage-deck/server.mjs))**：
+   - 新增 `Update-DynamicOverlayTexts` 僅在時間／倒數字串實際變更時原位更新 `TextBlock.Text`，不再拆建外框或重複呼叫 `ShowWindow`。
+   - 移除雙 PPT `CUT_SWAP` 後冗餘 `setStageMode`，並於所有舞台切換完成後立即呼叫 `overlayEngine.ensureTopmost()`（`ENSURE_TOPMOST`）即時釘回最頂層；收斂 `stateRev` 避免同一動作重複推送重繪。
+2. **主控台監看框逐筆 DOM 複用 ([app.js](file:///d:/AI-made/projects/ppt-stage-deck/public/app.js))**：
+   - 改寫 `renderOverlayMonitorCanvas` 為依 `overlayId` 逐筆對帳複用既有 DOM 節點（透過 `_ovlMeta` 保持事件閉包最新狀態），即使其他 DSK 軌道隨 CUT 進出，常駐時間／日期 DOM 仍 100% 維持存活不閃爍。
+3. **流程隊列拖入快捷盤與智慧去重 ([shotbox-pool-logic.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/shotbox-pool-logic.mjs)、[server.mjs](file:///d:/AI-made/projects/ppt-stage-deck/server.mjs)、[app.js](file:///d:/AI-made/projects/ppt-stage-deck/public/app.js))**：
+   - 流程項目 `dragstart` 改用 `effectAllowed = 'copyMove'` 並附帶 `application/x-stagedeck-flow`，快捷盤補齊 `dragenter` 授權與 PDF/Word 縮圖及紅／藍標籤；後端新增 `findMatchingLibraryItemForFlow`（0-DOM）於 `/api/library/import-item` 優先重用既有素材池項目、不製造雙胞胎且原流程卡片保留原位。
+4. **驗證與截圖存證 ([library-shotbox.test.mjs](file:///d:/AI-made/projects/ppt-stage-deck/test/library-shotbox.test.mjs)、[e2e-overlay-live-reality.test.mjs](file:///d:/AI-made/projects/ppt-stage-deck/test/e2e-overlay-live-reality.test.mjs))**：
+   - 親眼檢視 [e2e-flow-drag-shotbox.png](file:///d:/AI-made/projects/ppt-stage-deck/artifacts/e2e-flow-drag-shotbox.png) 與 [e2e-cut-clock-stage.png](file:///d:/AI-made/projects/ppt-stage-deck/artifacts/e2e-cut-clock-stage.png)，確認真機雙 PPT `CUT_SWAP` 後 `isAboveSlideShow === true` 且時鐘 DOM `removedCount === 0`、真實滑鼠拖放流程卡片至快捷盤去重與 PDF 縮圖標籤全過；全專案唯一合法裁判 `npm test` 執行 105 項：**104 項通過、0 項失敗、1 項跳過**（`[VirtualDisplay-4]` 因測試機已接有實體副螢幕依設計跳過），Exit Code `0`。
+
 ## [v1.3.2] - 2026-12-07 (第 1+2 優先系統資源優化 ＋ `stateRev` 過期回應防倒退守衛 ＋ A+B+C 三合一系統資源健康監控 · `npm test` 102/102 實測全綠)
 ### 實作摘要與關鍵修復
 1. **PDF.js 向量渲染降載與快取瘦身 ([doc-deck-logic.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/doc-deck-logic.mjs)、[doc-renderer.js](file:///d:/AI-made/projects/ppt-stage-deck/public/doc-renderer.js))**：

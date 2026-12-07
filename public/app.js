@@ -60,7 +60,8 @@ import {
 
 import {
   VIRTUAL_DISPLAY_MODES,
-  buildVirtualDisplayUiModel
+  buildVirtualDisplayUiModel,
+  buildStagePipToggleUiModel
 } from '/core/virtual-display-logic.mjs';
 
 import {
@@ -179,7 +180,7 @@ export async function dispatchAction(action, payload = {}) {
     const data = await res.json();
     if (data && data.state) {
       if (Number.isFinite(data.rev)) {
-        if (data.rev < latestAppliedStateRev) {
+        if (latestAppliedStateRev > 0 && data.rev <= latestAppliedStateRev) {
           return data;
         }
         latestAppliedStateRev = data.rev;
@@ -408,7 +409,8 @@ function setupFlowItemDragAndDrop(el, queueEl) {
       return;
     }
     currentDraggedFlowKey = el.dataset.flowKey;
-    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.effectAllowed = 'copyMove';
+    e.dataTransfer.setData('application/x-stagedeck-flow', el.dataset.flowKey);
     e.dataTransfer.setData('text/plain', el.dataset.flowKey);
     setTimeout(() => el.classList.add('is-dragging'), 0);
   });
@@ -419,6 +421,11 @@ function setupFlowItemDragAndDrop(el, queueEl) {
     queueEl.querySelectorAll('.pool-item').forEach((item) => {
       item.classList.remove('drag-over-top', 'drag-over-bottom', 'is-dragging');
     });
+    document.querySelectorAll('#shotboxGrid .shotbox-pad.is-drag-over').forEach((p) => {
+      p.classList.remove('is-drag-over');
+    });
+    const libOverlay = document.getElementById('libraryDropOverlay');
+    if (libOverlay) libOverlay.style.display = 'none';
   });
 
   el.addEventListener('dragover', (e) => {
@@ -5667,9 +5674,17 @@ function connectWs() {
         window.close();
         return;
       }
-      if (msg.type === 'STATE_UPDATE' && msg.data) {
+      if (msg.type === 'INIT_INFO' && msg.data) {
+        if (typeof msg.data.pipVisible === 'boolean') {
+          currentStagePipVisible = msg.data.pipVisible;
+        }
+        if (msg.data.screen) {
+          currentScreenTopology = msg.data.screen;
+        }
+        renderStagePipToggleButton();
+      } else if (msg.type === 'STATE_UPDATE' && msg.data) {
         if (Number.isFinite(msg.rev)) {
-          if (msg.rev < latestAppliedStateRev) {
+          if (latestAppliedStateRev > 0 && msg.rev <= latestAppliedStateRev) {
             return;
           }
           latestAppliedStateRev = Math.max(latestAppliedStateRev, msg.rev);
@@ -5677,7 +5692,21 @@ function connectWs() {
         syncTextDefaultStyleFromState(msg.data);
         renderState(msg.data);
       } else if (msg.type === 'VIRTUAL_DISPLAY_UPDATE' && msg.data?.virtualDisplay) {
+        if (typeof msg.data.pipVisible === 'boolean') {
+          currentStagePipVisible = msg.data.pipVisible;
+        }
+        if (msg.data.screen) {
+          currentScreenTopology = msg.data.screen;
+        }
         applyVirtualDisplayStatus(msg.data.virtualDisplay);
+      } else if (msg.type === 'STAGE_PIP_UPDATE' && msg.data) {
+        if (typeof msg.data.pipVisible === 'boolean') {
+          currentStagePipVisible = msg.data.pipVisible;
+        }
+        if (msg.data.screen) {
+          currentScreenTopology = msg.data.screen;
+        }
+        renderStagePipToggleButton();
       } else if (msg.type === 'SYSTEM_REC_LEVEL' && msg.data && isSystemBackendRecording) {
         updateRecordingMeterLevel(msg.data.level || 0);
       }
@@ -5692,6 +5721,7 @@ function connectWs() {
 
 function initUpdateSystem() {
   const btnVersionBadge = document.getElementById('btnVersionBadge');
+  const btnTopUpdateAlert = document.getElementById('btnTopUpdateAlert');
   const updateModal = document.getElementById('updateModal');
   const btnCloseUpdateModal = document.getElementById('btnCloseUpdateModal');
   const btnDismissUpdateModal = document.getElementById('btnDismissUpdateModal');
@@ -5713,6 +5743,29 @@ function initUpdateSystem() {
 
   function closeModal() {
     if (updateModal) updateModal.style.display = 'none';
+  }
+
+  function waitForRestartAndReload() {
+    let attempts = 0;
+    const maxAttempts = 30;
+    const timer = setInterval(async () => {
+      attempts += 1;
+      try {
+        const probe = await fetch('/api/check-update', { cache: 'no-store' });
+        if (probe.ok) {
+          clearInterval(timer);
+          window.location.reload();
+          return;
+        }
+      } catch { }
+      if (attempts >= maxAttempts) {
+        clearInterval(timer);
+        if (updateStatusMsg) {
+          updateStatusMsg.className = 'update-status-msg info';
+          updateStatusMsg.textContent = '⚠️ 伺服器重啟逾時，請手動重新整理頁面或重開 StageDeck。';
+        }
+      }
+    }, 1000);
   }
 
   async function checkUpdate(silent = false, force = false) {
@@ -5738,7 +5791,12 @@ function initUpdateSystem() {
       }
 
       if (data && data.hasUpdate) {
-        // 發現新版本！
+        // 發現新版本！同步亮起頂欄獨立提示鈕與設定選單版本徽章
+        if (btnTopUpdateAlert) {
+          btnTopUpdateAlert.style.display = 'inline-flex';
+          btnTopUpdateAlert.textContent = `⬆️ 發現新版 v${data.latestVersion} · 點擊更新`;
+          btnTopUpdateAlert.title = `GitHub 有新版本 v${data.latestVersion} 可更新，點擊立即查看並一鍵更新`;
+        }
         if (btnVersionBadge) {
           btnVersionBadge.classList.add('has-update');
           btnVersionBadge.textContent = `🟢 發現新版 v${data.latestVersion}`;
@@ -5764,14 +5822,17 @@ function initUpdateSystem() {
         }
       } else {
         // 已是最新版
+        if (btnTopUpdateAlert) {
+          btnTopUpdateAlert.style.display = 'none';
+        }
         if (btnVersionBadge) {
           btnVersionBadge.classList.remove('has-update');
-          btnVersionBadge.textContent = `v${data?.currentVersion || '1.0.0'}`;
-          btnVersionBadge.title = `目前版本 v${data?.currentVersion || '1.0.0'} (已是最新版)`;
+          btnVersionBadge.textContent = `v${data?.currentVersion || '1.1.0'}`;
+          btnVersionBadge.title = `目前版本 v${data?.currentVersion || '1.1.0'} (已是最新版)`;
         }
 
         if (!silent) {
-          const cur = data?.currentVersion || '1.0.0';
+          const cur = data?.currentVersion || '1.1.0';
           if (latestVerText) latestVerText.textContent = `v${data?.latestVersion || cur} (已是最新版)`;
           if (updateStatusMsg) {
             updateStatusMsg.className = 'update-status-msg success';
@@ -5807,15 +5868,24 @@ function initUpdateSystem() {
       if (updateProgressBar) updateProgressBar.style.display = 'none';
 
       if (data && data.ok) {
-        if (updateStatusMsg) {
-          updateStatusMsg.className = 'update-status-msg success';
-          updateStatusMsg.textContent = `✅ ${data.message || '更新完成！將在 3 秒後自動重新整理主控台...'}`;
-          updateStatusMsg.style.display = 'block';
-        }
         btnStartPerformUpdate.style.display = 'none';
-        setTimeout(() => {
-          window.location.reload();
-        }, 3000);
+        if (data.restarting) {
+          if (updateStatusMsg) {
+            updateStatusMsg.className = 'update-status-msg success';
+            updateStatusMsg.textContent = '✅ 更新完成！伺服器正在自動重啟，完成後將自動重新載入主控台...';
+            updateStatusMsg.style.display = 'block';
+          }
+          waitForRestartAndReload();
+        } else {
+          if (updateStatusMsg) {
+            updateStatusMsg.className = 'update-status-msg success';
+            updateStatusMsg.textContent = `✅ ${data.message || '更新完成！將在 2 秒後自動重新整理主控台...'}`;
+            updateStatusMsg.style.display = 'block';
+          }
+          setTimeout(() => {
+            window.location.reload();
+          }, 2000);
+        }
       } else {
         if (updateStatusMsg) {
           updateStatusMsg.className = 'update-status-msg error';
@@ -5839,6 +5909,7 @@ function initUpdateSystem() {
 
   // 事件監聽綁定
   btnVersionBadge?.addEventListener('click', () => checkUpdate(false, false));
+  btnTopUpdateAlert?.addEventListener('click', () => checkUpdate(false, false));
   btnCheckUpdateManual?.addEventListener('click', () => checkUpdate(false, true));
   btnStartPerformUpdate?.addEventListener('click', performUpdate);
   btnCloseUpdateModal?.addEventListener('click', closeModal);
@@ -5847,8 +5918,9 @@ function initUpdateSystem() {
     if (e.target === updateModal) closeModal();
   });
 
-  // 開機後延遲 1.5 秒執行靜默檢查
+  // 開機後延遲 1.5 秒執行靜默檢查，之後每 30 分鐘定期靜默巡檢
   setTimeout(() => checkUpdate(true, false), 1500);
+  setInterval(() => checkUpdate(true, false), 30 * 60 * 1000);
 }
 
 // ============================================================================
@@ -6942,12 +7014,12 @@ export async function uploadFilesToLibrary(fileList, bindPad = null) {
   if (badge && !currentState) badge.textContent = prevText;
 }
 
-export async function importDeckItemToLibrary({ type, id = '', payload = null, bindPad = null } = {}) {
+export async function importDeckItemToLibrary({ type, id = '', payload = null, bindPad = null, reuseExisting = undefined } = {}) {
   try {
     const res = await fetch('/api/library/import-item', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ type, id, payload, bindPad })
+      body: JSON.stringify({ type, id, payload, bindPad, reuseExisting })
     });
     const data = await res.json();
     if (!data?.ok) {
@@ -7144,7 +7216,7 @@ export function renderShotboxPads(state) {
     padEl.setAttribute('tabindex', '0');
 
     if (!item) {
-      padEl.title = `空快捷方塊 #${padId} (${hotkey}) · 可從右下『🗂️ 素材池』或資料夾直接拖入素材綁定`;
+      padEl.title = `空快捷方塊 #${padId} (${hotkey}) · 可從左上『📋 流程隊列』、右下『🗂️ 素材池』或資料夾直接拖入素材綁定`;
       padEl.innerHTML = `
         <div class="shotbox-pad-top">
           <span class="shotbox-hotkey-tag">${shortKey}</span>
@@ -7161,15 +7233,18 @@ export function renderShotboxPads(state) {
         : (shotbox.triggerMode === 'pgm' ? '點擊直上 PGM 播出' : '點擊送入 PVW 預監');
       padEl.title = `[${hotkey}] ${label} (${typeInfo.label}) · ${modeHint}`;
 
+      const typeBadgeHtml = typeInfo.tone
+        ? `<span class="badge pool-badge is-doc-tone-${typeInfo.tone}" style="font-size:10px; padding:1px 5px;">${typeInfo.short}</span>`
+        : `<span style="font-size:11px;">${typeInfo.icon}</span>`;
       const statusBadgeHtml = status === 'pgm'
         ? '<span class="shotbox-status-dot is-pgm">PGM</span>'
         : status === 'pvw'
           ? '<span class="shotbox-status-dot is-pvw">PVW</span>'
           : status === 'bg-audio-on'
             ? '<span class="shotbox-status-dot is-audio">🔊 放音</span>'
-            : `<span style="font-size:11px;">${typeInfo.icon}</span>`;
+            : typeBadgeHtml;
 
-      const bgThumbHtml = (item.thumbUrl && (item.type === 'image' || item.type === 'ppt'))
+      const bgThumbHtml = (item.thumbUrl && (item.type === 'image' || item.type === 'ppt' || item.type === 'pdf' || item.type === 'word'))
         ? `<img src="${escapeHtmlAttr(item.thumbUrl)}" alt="" class="shotbox-pad-bg-thumb" loading="lazy" />`
         : '';
 
@@ -7198,14 +7273,22 @@ export function renderShotboxPads(state) {
     });
 
     // 拖放綁定支援：接受 (1) 素材池卡片、(2) 當日流程卡片、(3) 電腦外部檔案
+    padEl.addEventListener('dragenter', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'copy';
+      padEl.classList.add('is-drag-over');
+    });
     padEl.addEventListener('dragover', (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
       ev.dataTransfer.dropEffect = 'copy';
       padEl.classList.add('is-drag-over');
     });
-    padEl.addEventListener('dragleave', () => {
-      padEl.classList.remove('is-drag-over');
+    padEl.addEventListener('dragleave', (ev) => {
+      if (!padEl.contains(ev.relatedTarget)) {
+        padEl.classList.remove('is-drag-over');
+      }
     });
     padEl.addEventListener('drop', async (ev) => {
       ev.preventDefault();
@@ -7218,12 +7301,14 @@ export function renderShotboxPads(state) {
         return;
       }
 
-      const flowKey = currentDraggedFlowKey || ev.dataTransfer?.getData('text/plain');
+      const flowKey = currentDraggedFlowKey
+        || ev.dataTransfer?.getData('application/x-stagedeck-flow')
+        || ev.dataTransfer?.getData('text/plain');
       if (flowKey && flowKey.includes(':') && !ev.dataTransfer?.files?.length) {
         const sepIdx = flowKey.indexOf(':');
         const fType = flowKey.slice(0, sepIdx);
         const fId = flowKey.slice(sepIdx + 1);
-        await importDeckItemToLibrary({ type: fType, id: fId, bindPad: padId });
+        await importDeckItemToLibrary({ type: fType, id: fId, bindPad: padId, reuseExisting: true });
         return;
       }
 
@@ -7583,10 +7668,47 @@ function initLibraryAndShotboxSystem() {
 // 🖥️ 開源虛擬副螢幕一鍵開關系統 (Zoom 第二螢幕投放專用 · 選項 A 免彈窗秒切)
 let currentVirtualDisplayStatus = null;
 let virtualDisplayBusy = false;
+let currentStagePipVisible = true;
+let currentScreenTopology = null;
+let stagePipBusy = false;
+
+function isCurrentSingleScreenMode() {
+  if (currentVirtualDisplayStatus && currentVirtualDisplayStatus.mode) {
+    return (
+      currentVirtualDisplayStatus.mode === VIRTUAL_DISPLAY_MODES.VIRTUAL_STANDBY ||
+      currentVirtualDisplayStatus.mode === VIRTUAL_DISPLAY_MODES.UNINSTALLED
+    );
+  }
+  if (currentScreenTopology && typeof currentScreenTopology.primary === 'boolean') {
+    return Boolean(currentScreenTopology.primary);
+  }
+  return false;
+}
+
+function renderStagePipToggleButton() {
+  const pipBtn = document.getElementById('btnStagePipToggle');
+  if (!pipBtn) return;
+  const ui = buildStagePipToggleUiModel({
+    isSingleScreen: isCurrentSingleScreenMode(),
+    pipVisible: currentStagePipVisible,
+    busy: stagePipBusy
+  });
+  pipBtn.style.display = ui.visible ? 'inline-flex' : 'none';
+  pipBtn.disabled = Boolean(ui.disabled);
+  pipBtn.classList.toggle('is-active', Boolean(ui.active));
+  pipBtn.textContent = ui.label;
+  if (ui.tooltip) pipBtn.title = ui.tooltip;
+}
 
 function applyVirtualDisplayStatus(status, busyAction = '') {
   if (status && typeof status === 'object') {
     currentVirtualDisplayStatus = status;
+    if (typeof status.pipVisible === 'boolean') {
+      currentStagePipVisible = status.pipVisible;
+    }
+    if (status.screen) {
+      currentScreenTopology = status.screen;
+    }
   }
   const pillEl = document.getElementById('displayStatusPill');
   const textEl = document.getElementById('displayStatusText');
@@ -7626,6 +7748,7 @@ function applyVirtualDisplayStatus(status, busyAction = '') {
   btnEl.disabled = Boolean(ui.buttonDisabled || virtualDisplayBusy);
   btnEl.classList.toggle('is-active', Boolean(ui.buttonActive));
   btnEl.textContent = ui.buttonLabel;
+  renderStagePipToggleButton();
 }
 
 async function refreshVirtualDisplayStatus() {
@@ -7634,6 +7757,18 @@ async function refreshVirtualDisplayStatus() {
     const data = await res.json();
     if (data && data.mode) {
       applyVirtualDisplayStatus(data);
+    }
+  } catch { }
+}
+
+async function refreshStagePipStatus() {
+  try {
+    const res = await fetch('/api/stage-pip/status');
+    const data = await res.json();
+    if (data && data.ok) {
+      if (typeof data.pipVisible === 'boolean') currentStagePipVisible = data.pipVisible;
+      if (data.screen) currentScreenTopology = data.screen;
+      renderStagePipToggleButton();
     }
   } catch { }
 }
@@ -7671,7 +7806,35 @@ function initVirtualDisplaySystem() {
       }
     });
   }
+
+  const pipBtn = document.getElementById('btnStagePipToggle');
+  if (pipBtn) {
+    pipBtn.addEventListener('click', async () => {
+      if (stagePipBusy) return;
+      stagePipBusy = true;
+      renderStagePipToggleButton();
+      try {
+        const res = await fetch('/api/stage-pip/toggle', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ visible: !currentStagePipVisible })
+        });
+        const data = await res.json();
+        if (data && data.ok) {
+          if (typeof data.pipVisible === 'boolean') currentStagePipVisible = data.pipVisible;
+          if (data.screen) currentScreenTopology = data.screen;
+        }
+      } catch {
+        await refreshStagePipStatus();
+      } finally {
+        stagePipBusy = false;
+        renderStagePipToggleButton();
+      }
+    });
+  }
+
   refreshVirtualDisplayStatus();
+  refreshStagePipStatus();
 }
 
 // ============================================================================
@@ -8261,22 +8424,48 @@ function renderOverlayMonitorCanvas(slot, state) {
 
   const layer = canvas.querySelector('.dsk-items-layer');
   if (!layer) return;
-  layer.innerHTML = '';
 
   const list = slot === 'pgm' ? (state.pgmOverlays || []) : (state.pvwOverlays || []);
-  if (!Array.isArray(list) || list.length === 0) return;
+  if (!Array.isArray(list) || list.length === 0) {
+    layer.innerHTML = '';
+    return;
+  }
 
   const editable = canEditMonitorOverlay({ state, slot, activeDockTab: currentDockTab });
   const nowMs = Date.now();
-
-  for (const rawOv of list) {
+  const entries = list.map((rawOv) => {
     const model = buildOverlayRenderModel(rawOv, nowMs);
-    const el = document.createElement('div');
+    const itemSig = JSON.stringify({
+      id: model.id,
+      channel: model.channel,
+      kind: model.kind,
+      keyMode: model.keyMode || 'alpha',
+      theme: model.theme,
+      visible: rawOv.visible !== false,
+      imageConfig: rawOv.imageConfig || null,
+      pptKeyConfig: rawOv.pptKeyConfig || null,
+      align: rawOv.cardConfig?.align || model.align || 'center',
+      hasSub: Boolean(model.subText)
+    });
+    return { rawOv, model, itemSig };
+  });
+
+  const targetSigMap = new Map(entries.map((e) => [e.model.id, e.itemSig]));
+  const reusableMap = new Map();
+  for (const child of Array.from(layer.children)) {
+    const cid = child?.dataset?.overlayId || '';
+    if (!cid || !targetSigMap.has(cid) || child._itemSig !== targetSigMap.get(cid)) {
+      child.remove();
+    } else {
+      reusableMap.set(cid, child);
+    }
+  }
+
+  entries.forEach(({ rawOv, model, itemSig }, idx) => {
     const isSel = dskSelectedItem && dskSelectedItem.slot === slot && dskSelectedItem.id === model.id;
     const isVisualKey = model.kind === 'image' || model.kind === 'ppt-key';
     const isFullscreenKey = isVisualKey && Boolean(model.fitFullscreen);
-
-    el.className = [
+    const nextClass = [
       'dsk-overlay-item',
       `is-${model.kind}`,
       isVisualKey ? 'is-visual-key' : `is-theme-${model.theme}`,
@@ -8284,20 +8473,74 @@ function renderOverlayMonitorCanvas(slot, state) {
       editable ? 'is-editable' : '',
       isSel ? 'is-selected' : ''
     ].filter(Boolean).join(' ');
+    const nextOpacity = String(model.opacity ?? 1);
+    const nextAlign = model.align || 'center';
+    const nextTitle = editable
+      ? `${model.title}｜拖曳自由移動 · 轉滾輪或拉右下圓點縮放 · 按住 Alt 暫停磁吸 · 雙擊編輯`
+      : `${model.title}｜解鎖互動鎖或切換至『✨ 疊加素材』分頁可即時調整位置`;
+
+    const existingEl = reusableMap.get(model.id);
+    if (existingEl) {
+      if (existingEl.className !== nextClass) existingEl.className = nextClass;
+      if (existingEl.style.opacity !== nextOpacity) existingEl.style.opacity = nextOpacity;
+      if (existingEl.style.textAlign !== nextAlign) existingEl.style.textAlign = nextAlign;
+      if (existingEl.title !== nextTitle) existingEl.title = nextTitle;
+
+      if (!isVisualKey) {
+        const mainEl = existingEl.querySelector('.dsk-ovl-main');
+        if (mainEl && mainEl.textContent !== model.mainText) {
+          mainEl.textContent = model.mainText;
+        }
+        const subEl = existingEl.querySelector('.dsk-ovl-sub');
+        if (subEl && subEl.textContent !== (model.subText || '')) {
+          subEl.textContent = model.subText || '';
+        }
+      }
+
+      const prevMeta = existingEl._ovlMeta || {};
+      const rawUrl = prevMeta.rawUrl || '';
+      const displayUrl = prevMeta.displayUrl || '';
+      existingEl._ovlMeta = { rawOv, model, isFullscreenKey, rawUrl, displayUrl };
+      existingEl._canvasSize = { cw, ch };
+
+      if (layer.children[idx] !== existingEl) {
+        layer.insertBefore(existingEl, layer.children[idx] || null);
+      }
+
+      layoutOverlayElementInCanvas(
+        existingEl,
+        {
+          kind: model.kind,
+          xNorm: model.xNorm,
+          yNorm: model.yNorm,
+          scale: model.scale,
+          fitFullscreen: isFullscreenKey,
+          rawUrl,
+          displayUrl
+        },
+        cw,
+        ch
+      );
+      return;
+    }
+
+    const el = document.createElement('div');
+    el._itemSig = itemSig;
+    el._canvasSize = { cw, ch };
+    el.className = nextClass;
     el.dataset.slot = slot;
     el.dataset.overlayId = model.id;
     el.dataset.dskChannel = model.channel;
-    el.style.opacity = String(model.opacity ?? 1);
-    el.style.textAlign = model.align || 'center';
-    el.title = editable
-      ? `${model.title}｜拖曳自由移動 · 轉滾輪或拉右下圓點縮放 · 按住 Alt 暫停磁吸 · 雙擊編輯`
-      : `${model.title}｜解鎖互動鎖或切換至『✨ 疊加素材』分頁可即時調整位置`;
+    el.style.opacity = nextOpacity;
+    el.style.textAlign = nextAlign;
+    el.title = nextTitle;
 
     let rawUrl = '';
     let displayUrl = '';
     if (isVisualKey) {
       rawUrl = model.mediaUrl || model.fallbackMediaUrl || '';
       const rerenderKeyed = () => {
+        el._itemSig = '';
         if (currentState) {
           renderOverlayMonitorCanvas('pvw', currentState);
           renderOverlayMonitorCanvas('pgm', currentState);
@@ -8317,19 +8560,21 @@ function renderOverlayMonitorCanvas(slot, state) {
               height: imgNode.naturalHeight
             });
           }
+          const latestMeta = el._ovlMeta || { model, isFullscreenKey, rawUrl, displayUrl };
+          const sz = el._canvasSize || { cw, ch };
           layoutOverlayElementInCanvas(
             el,
             {
-              kind: model.kind,
-              xNorm: model.xNorm,
-              yNorm: model.yNorm,
-              scale: model.scale,
-              fitFullscreen: isFullscreenKey,
-              rawUrl,
-              displayUrl
+              kind: latestMeta.model.kind,
+              xNorm: latestMeta.model.xNorm,
+              yNorm: latestMeta.model.yNorm,
+              scale: latestMeta.model.scale,
+              fitFullscreen: latestMeta.isFullscreenKey,
+              rawUrl: latestMeta.rawUrl,
+              displayUrl: latestMeta.displayUrl
             },
-            cw,
-            ch
+            sz.cw,
+            sz.ch
           );
         });
         if (model.fallbackMediaUrl && displayUrl !== model.fallbackMediaUrl) {
@@ -8346,12 +8591,15 @@ function renderOverlayMonitorCanvas(slot, state) {
       `;
     }
 
+    el._ovlMeta = { rawOv, model, isFullscreenKey, rawUrl, displayUrl };
+
     el.addEventListener('dblclick', (ev) => {
       ev.stopPropagation();
-      loadOverlayIntoEditor(rawOv, {
-        libraryId: rawOv.sourceLibraryId || null,
+      const meta = el._ovlMeta || { rawOv, model };
+      loadOverlayIntoEditor(meta.rawOv, {
+        libraryId: meta.rawOv.sourceLibraryId || null,
         liveSlot: slot,
-        liveId: model.id
+        liveId: meta.model.id
       });
       switchDockTab('overlay');
     });
@@ -8360,28 +8608,32 @@ function renderOverlayMonitorCanvas(slot, state) {
       if (!canEditMonitorOverlay({ state: currentState, slot, activeDockTab: currentDockTab })) return;
       ev.preventDefault();
       ev.stopPropagation();
+      const meta = el._ovlMeta || { model, isFullscreenKey, rawUrl, displayUrl };
+      const curModel = meta.model;
+      const curFull = meta.isFullscreenKey;
+      const sz = el._canvasSize || { cw, ch };
       const delta = ev.deltaY < 0 ? 0.05 : -0.05;
-      const curScale = Number(el.style.getPropertyValue('--dsk-scale')) || model.scale || 1.0;
+      const curScale = Number(el.style.getPropertyValue('--dsk-scale')) || curModel.scale || 1.0;
       const nextScale = clampOverlayScale(curScale + delta, 1.0);
       const canvasRect = canvas.getBoundingClientRect();
       layoutOverlayElementInCanvas(
         el,
         {
-          kind: model.kind,
-          xNorm: model.xNorm,
-          yNorm: model.yNorm,
+          kind: curModel.kind,
+          xNorm: curModel.xNorm,
+          yNorm: curModel.yNorm,
           scale: nextScale,
           fitFullscreen: false,
-          rawUrl,
-          displayUrl
+          rawUrl: meta.rawUrl,
+          displayUrl: meta.displayUrl
         },
-        Math.max(10, canvasRect.width || cw),
-        Math.max(10, canvasRect.height || ch)
+        Math.max(10, canvasRect.width || sz.cw),
+        Math.max(10, canvasRect.height || sz.ch)
       );
-      dskSelectedItem = { slot, id: model.id };
-      if (overlayEditorDraft.channel === model.channel || overlayEditorDraft.editingLiveId === model.id) {
+      dskSelectedItem = { slot, id: curModel.id };
+      if (overlayEditorDraft.channel === curModel.channel || overlayEditorDraft.editingLiveId === curModel.id) {
         overlayEditorDraft.scale = nextScale;
-        if (isFullscreenKey) {
+        if (curFull) {
           if (overlayEditorDraft.kind === 'image') overlayEditorDraft.imageConfig.fitFullscreen = false;
           if (overlayEditorDraft.kind === 'ppt-key') overlayEditorDraft.pptKeyConfig.fitFullscreen = false;
         }
@@ -8392,9 +8644,9 @@ function renderOverlayMonitorCanvas(slot, state) {
         dskTransformThrottleAt = now;
         dispatchAction('OVERLAY_UPDATE_TRANSFORM', {
           slot,
-          id: model.id,
+          id: curModel.id,
           scale: nextScale,
-          exitFullscreen: isFullscreenKey
+          exitFullscreen: curFull
         });
       }
     }, { passive: false });
@@ -8404,35 +8656,39 @@ function renderOverlayMonitorCanvas(slot, state) {
       if (!canEditMonitorOverlay({ state: currentState, slot, activeDockTab: currentDockTab })) return;
       ev.preventDefault();
       ev.stopPropagation();
+      const meta = el._ovlMeta || { rawOv, model, isFullscreenKey, rawUrl, displayUrl };
+      const curModel = meta.model;
+      const curRaw = meta.rawOv;
+      const curFull = meta.isFullscreenKey;
       const isResize = Boolean(ev.target.closest('.dsk-resize-handle'));
       const canvasRect = canvas.getBoundingClientRect();
-      dskSelectedItem = { slot, id: model.id };
+      dskSelectedItem = { slot, id: curModel.id };
       dskActiveDrag = {
         mode: isResize ? 'resize' : 'move',
         slot,
-        id: model.id,
-        channel: model.channel,
-        kind: model.kind,
-        wasFullscreen: isFullscreenKey,
-        rawUrl,
-        displayUrl,
-        sourceLibraryId: rawOv.sourceLibraryId || null,
+        id: curModel.id,
+        channel: curModel.channel,
+        kind: curModel.kind,
+        wasFullscreen: curFull,
+        rawUrl: meta.rawUrl,
+        displayUrl: meta.displayUrl,
+        sourceLibraryId: curRaw.sourceLibraryId || null,
         el,
         canvas,
         canvasRect,
         startX: ev.clientX,
         startY: ev.clientY,
-        origXNorm: isFullscreenKey ? 0.5 : model.xNorm,
-        origYNorm: isFullscreenKey ? 0.5 : model.yNorm,
-        origScale: model.scale,
-        curXNorm: isFullscreenKey ? 0.5 : model.xNorm,
-        curYNorm: isFullscreenKey ? 0.5 : model.yNorm,
-        curScale: model.scale
+        origXNorm: curFull ? 0.5 : curModel.xNorm,
+        origYNorm: curFull ? 0.5 : curModel.yNorm,
+        origScale: curModel.scale,
+        curXNorm: curFull ? 0.5 : curModel.xNorm,
+        curYNorm: curFull ? 0.5 : curModel.yNorm,
+        curScale: curModel.scale
       };
       el.classList.add('is-selected');
     });
 
-    layer.appendChild(el);
+    layer.insertBefore(el, layer.children[idx] || null);
     layoutOverlayElementInCanvas(
       el,
       {
@@ -8447,7 +8703,7 @@ function renderOverlayMonitorCanvas(slot, state) {
       cw,
       ch
     );
-  }
+  });
 }
 
 function renderOverlayDock(state) {

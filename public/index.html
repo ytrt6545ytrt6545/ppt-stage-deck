@@ -20,6 +20,8 @@
         <span id="displayStatusPill" class="top-ready-pill"><span id="displayStatusDot" class="ready-dot"></span><span id="displayStatusText">DISPLAY 2 就緒</span></span>
         <button id="btnVirtualDisplayToggle" type="button" class="btn-outline btn-sm btn-virtual-display"
           style="display:none;" title="一鍵啟用或關閉 1920×1080 虛擬副螢幕（供 Zoom 分享『螢幕 2』投放）">🖥️ 啟用虛擬副螢幕</button>
+        <button id="btnStagePipToggle" type="button" class="btn-outline btn-sm btn-stage-pip"
+          style="display:none;" title="單螢幕置頂子母小舞台顯示開關">🗗 隱藏小舞台</button>
         <span id="screenBadge" class="badge badge-live" style="display:none;">第二螢幕就緒 (DISPLAY2)</span>
         <span id="outputModeBadge" class="badge" style="display:none;">PPT 播出中</span>
         <span id="bgAudioBadge" class="badge badge-bg-audio" style="display:none;" title="點擊停止背景音訊播放">🎵 背景音播放中</span>
@@ -35,6 +37,10 @@
           <button id="btnDockSelfIn" type="button" class="btn btn-sm is-pvw-solid"
             style="display:none;" title="關閉此獨立視窗並返回主控台">↙ 收回主視窗</button>
         </div>
+
+        <!-- GitHub 有新版本時顯示之頂欄醒目更新提醒按鈕 -->
+        <button id="btnTopUpdateAlert" type="button" class="btn btn-sm btn-top-update-alert"
+          style="display:none;" title="GitHub 有新版本可更新，點擊立即查看並一鍵更新">⬆️ 有新版本可更新</button>
 
         <!-- 非阻斷「⚙️ 顯示與主視覺」收納 Popover -->
         <div id="displaySettingsWrap" class="display-settings-wrap">
@@ -80,7 +86,7 @@
               <button id="btnOpenHelpModal" type="button" class="btn-outline btn-sm btn-help-guide" title="查看系統解決方案與現場操作說明">📖 使用說明</button>
               <div id="updateBadgeWrap" class="update-badge-wrap">
                 <button id="btnVersionBadge" type="button" class="btn-version-badge"
-                  title="目前版本 v1.0.1 (點擊檢查更新)">v1.0.1</button>
+                  title="目前版本 v1.1.0 (點擊檢查更新)">v1.1.0</button>
               </div>
             </div>
           </div>
@@ -1164,7 +1170,7 @@
         <div class="update-version-row">
           <div class="version-item">
             <span class="version-label">目前本機版本</span>
-            <span id="currentVerText" class="version-val">v1.0.1</span>
+            <span id="currentVerText" class="version-val">v1.1.0</span>
           </div>
           <div class="version-arrow">➜</div>
           <div class="version-item">
@@ -1219,15 +1225,19 @@
           <div class="help-steps-list">
             <div class="help-step-item">
               <span class="step-num">1</span>
-              <div><strong>素材入列</strong>：將簡報（<code>.pptx</code>）或影音直接拖入左側「流程隊列」。</div>
+              <div><strong>螢幕與素材就位</strong>：雙螢幕按 <code>Win+P</code> 選「延伸」；單機／Zoom 可使用右下角「子母小舞台」或頂欄「<code>🖥️ 啟用虛擬副螢幕</code>」。將簡報（<code>.pptx/.pptm</code>）、文件（<code>.pdf/.docx</code>）或影音拖入左側「流程隊列」。</div>
             </div>
             <div class="help-step-item">
               <span class="step-num">2</span>
-              <div><strong>預監與 CUT</strong>：單擊送入左側綠色 <strong>PVW 預監</strong>，確認無誤按中央 <strong>CUT 切換</strong> 推上右側紅色 <strong>PGM 現場</strong>（或雙擊流程卡片直上 PGM）。</div>
+              <div><strong>預監與 CUT 切換</strong>：單擊送入左側綠色 <strong>PVW 預監</strong>，確認無誤按中央 <strong>CUT 切換</strong> 推上右側紅色 <strong>PGM 現場</strong>（或雙擊卡片直上 PGM）。純音檔點擊僅背景放音，不蓋掉大螢幕畫面。</div>
             </div>
             <div class="help-step-item">
               <span class="step-num">3</span>
-              <div><strong>單一主控運輸列</strong>：所有手抄稿、影音與音檔之播放、<code>±5s</code> 與進度拖曳（支援滑鼠滾輪微調）統一於雙監視器正下方的主控運輸列操作。</div>
+              <div><strong>文件滿版放大與 DSK 疊加</strong>：PDF / Word 支援「整頁 / 滿寬分段 / 滿版」切換與滾輪 100%～400% 無損放大；工作塢「✨ 疊加素材」可將時間、倒數與上字卡穿透疊加於 PPT 與所有舞台之上。</div>
+            </div>
+            <div class="help-step-item">
+              <span class="step-num">4</span>
+              <div><strong>一鍵線上更新</strong>：GitHub 有新版本時頂欄會自動亮起綠色更新提示，點擊即可一鍵下載更新並自動重啟，私有素材 100% 絕對保護不遺失。</div>
             </div>
           </div>
         </div>

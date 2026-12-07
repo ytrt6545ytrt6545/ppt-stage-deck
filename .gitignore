@@ -6,10 +6,12 @@
 node_modules/
 dist/
 runtime/
+vendor/
 node.exe
 
 # 測試暫存與快照日誌
 *.log
+logs/
 .env
 .tmp_cdp_profile/
 scratch/
@@ -18,6 +20,8 @@ artifacts/
 # 使用者私有素材排除（保留資料夾結構，排除大型簡報與多媒體）
 assets/slides/*
 !assets/slides/.gitkeep
+assets/docs/*
+!assets/docs/.gitkeep
 assets/videos/*
 !assets/videos/.gitkeep
 assets/images/*
@@ -28,6 +32,25 @@ assets/previews/*
 !assets/previews/.gitkeep
 assets/key-visual/*
 !assets/key-visual/.gitkeep
+assets/media-pool/*
+!assets/media-pool/.gitkeep
+assets/amrtf-cues/*
+!assets/amrtf-cues/.gitkeep
+assets/overlay-cues/*
+!assets/overlay-cues/.gitkeep
+assets/web-cues/*
+!assets/web-cues/.gitkeep
+assets/recordings/*
+!assets/recordings/.gitkeep
+assets/texts/*
+!assets/texts/.gitkeep
+
+# 暫存、更新與雲端同步衝突檔
+*.tmp
+*.bak
+*\[conflicted*\]*
+.tmp_update/
+.tmp_update.zip
 
 # 測試夾具中的大檔案影音排除
 test/fixtures/videos/*.mp4

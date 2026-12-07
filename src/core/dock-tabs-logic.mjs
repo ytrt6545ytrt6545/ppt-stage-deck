@@ -6,11 +6,14 @@
 export const DOCK_TABS_STORAGE_KEY = 'stage_deck_visible_dock_tabs';
 
 export const DOCK_TAB_CATALOG = Object.freeze([
+  Object.freeze({ id: 'library', label: '🗂️ 素材池', defaultVisible: true }),
   Object.freeze({ id: 'player', label: '🎬 影音播控器', defaultVisible: true }),
-  Object.freeze({ id: 'ppt', label: '📑 PPT 快選與修改', defaultVisible: true }),
+  Object.freeze({ id: 'ppt', label: '📑 文件快選與修改', defaultVisible: true }),
   Object.freeze({ id: 'notice', label: '📢 臨時字卡 / 回收桶', defaultVisible: false }),
   Object.freeze({ id: 'amrtf', label: '📖 大慈恩手抄稿', defaultVisible: false }),
-  Object.freeze({ id: 'text', label: '📝 文字速投', defaultVisible: false })
+  Object.freeze({ id: 'text', label: '📝 文字速投', defaultVisible: false }),
+  Object.freeze({ id: 'lamrim', label: '🔍 廣論查播', defaultVisible: false }),
+  Object.freeze({ id: 'overlay', label: '✨ 疊加素材', defaultVisible: false })
 ]);
 
 export const ALL_DOCK_TAB_IDS = Object.freeze(DOCK_TAB_CATALOG.map((t) => t.id));
