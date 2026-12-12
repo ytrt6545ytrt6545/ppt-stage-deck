@@ -119,6 +119,24 @@ test('[State-3] 影片池全螢幕插播與播畢 (VIDEO_ENDED) 自動無縫切�
   assert.equal(s.pgm.currentSlide, 3);
 });
 
+test('[State-3b] VIDEO_ENDED 帶 url：舊片結束訊號不清新片、重複訊號冪等', () => {
+  const sm = new DeckStateMachine({ pptPool: samplePptPool, videoPool: sampleVideoPool });
+  let s = sm.dispatch(DECK_ACTIONS.PLAY_VIDEO, { videoId: '01_前行緣念' });
+  const urlA = s.activeVideo.url;
+  assert.ok(urlA);
+
+  // 不相符的 url（舊片收尾訊號）不得清掉當前播出
+  s = sm.dispatch(DECK_ACTIONS.VIDEO_ENDED, { url: '/stale/other.mp4' });
+  assert.equal(s.outputMode, 'video');
+  assert.equal(s.activeVideo.url, urlA);
+
+  // 相符 url 正常結束；第二個來源重複送出應為無害
+  s = sm.dispatch(DECK_ACTIONS.VIDEO_ENDED, { url: urlA });
+  assert.equal(s.activeVideo, null);
+  s = sm.dispatch(DECK_ACTIONS.VIDEO_ENDED, { url: urlA });
+  assert.equal(s.activeVideo, null);
+});
+
 test('[State-4] (A+B+C) 影片上 PVW 預覽 (靜音) + 時間點拖曳 + CUT_SWAP 接續起播閉環', () => {
   const sm = new DeckStateMachine({ pptPool: samplePptPool, videoPool: sampleVideoPool });
 

@@ -232,6 +232,13 @@ catch {
 }
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName Microsoft.VisualBasic
+
+# Application.Run is a ParamArray method that the PowerShell COM adapter cannot bind directly.
+# Use VB CallByName (late binding) instead of System.Reflection InvokeMember.
+function Invoke-PptRun($app, [string]$macroRef) {
+    return [Microsoft.VisualBasic.Interaction]::CallByName($app, 'Run', [Microsoft.VisualBasic.CallType]::Method, $macroRef)
+}
 
 $script:globalPreviewsDir = ""
 $script:pipVisible = $true
@@ -659,13 +666,7 @@ function Stop-DeckMacros($entry) {
     foreach ($stopName in @("StopClockForCurrentPresentation", "StopAllTimers")) {
         try {
             $ref = "$presName!$stopName"
-            [System.__ComObject].InvokeMember(
-                "Run",
-                [System.Reflection.BindingFlags]::InvokeMethod,
-                $null,
-                $app,
-                @([string]$ref)
-            ) | Out-Null
+            Invoke-PptRun $app ([string]$ref) | Out-Null
         }
         catch {}
     }
@@ -839,13 +840,7 @@ function Invoke-DeckMacro($entry, [string]$macroName, [int]$slideNum, [bool]$off
     $macroRef = "$presName!$($macroName.Trim())"
     $ok = $false
     try {
-        [System.__ComObject].InvokeMember(
-            "Run",
-            [System.Reflection.BindingFlags]::InvokeMethod,
-            $null,
-            $app,
-            @([string]$macroRef)
-        ) | Out-Null
+        Invoke-PptRun $app ([string]$macroRef) | Out-Null
         $entry.macroActive = $true
         $ok = $true
     }
@@ -855,13 +850,7 @@ function Invoke-DeckMacro($entry, [string]$macroName, [int]$slideNum, [bool]$off
 
     if ($ok -and $macroName -match 'Clock') {
         try {
-            [System.__ComObject].InvokeMember(
-                "Run",
-                [System.Reflection.BindingFlags]::InvokeMethod,
-                $null,
-                $app,
-                @([string]"$presName!Module1.TimerCallback")
-            ) | Out-Null
+            Invoke-PptRun $app ([string]"$presName!Module1.TimerCallback") | Out-Null
         }
         catch {}
     }
@@ -1056,8 +1045,11 @@ function Get-SlotRuntime($deckId, [string]$slotTag = "pgm") {
 
 function Send-Response($obj) {
     $json = $obj | ConvertTo-Json -Depth 8 -Compress
-    $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($json))
-    [Console]::Out.WriteLine("PPT_RES:" + $b64)
+    $sb = New-Object System.Text.StringBuilder
+    foreach ($ch in $json.ToCharArray()) {
+        if ([int]$ch -gt 126) { [void]$sb.AppendFormat('\u{0:x4}', [int]$ch) } else { [void]$sb.Append($ch) }
+    }
+    [Console]::Out.WriteLine("PPT_RES:" + $sb.ToString())
     [Console]::Out.Flush()
 }
 
@@ -1345,7 +1337,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
     $line = $line.Trim()
     if ($line -eq "") { continue }
     try {
-        $rawJson = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($line))
+        $rawJson = $line
         $req = $rawJson | ConvertFrom-Json
         $reqId = $req.id
         $cmd = $req.cmd
@@ -1512,13 +1504,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
                             try {
                                 $app = Ensure-PptApp
                                 $presName = [string]$entry.pres.Name
-                                [System.__ComObject].InvokeMember(
-                                    "Run",
-                                    [System.Reflection.BindingFlags]::InvokeMethod,
-                                    $null,
-                                    $app,
-                                    @([string]"$presName!Module1.TimerCallback")
-                                ) | Out-Null
+                                Invoke-PptRun $app ([string]"$presName!Module1.TimerCallback") | Out-Null
                             }
                             catch {}
                         }

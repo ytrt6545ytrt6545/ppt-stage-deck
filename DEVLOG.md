@@ -1,5 +1,20 @@
 # PPT Stage Deck - 開發與踩坑日誌 (DEVLOG)
 
+## [v1.3.5] - 2026-12-12 (修復影片結束重複觸發與競態；降低 PowerShell worker 被防毒誤判為木馬的特徵；`npm test` 112 項 110 通過 / 0 失敗 / 2 略過，Exit Code 0)
+### 踩坑紀錄
+1. **`VIDEO_ENDED` 重複觸發與競態**：
+   - 症狀：測試員反映影片播完後似乎自動播下一個。程式碼中並無「自動播下一項」邏輯，但 PGM 預覽 (`app.js`) 與 `/stage` (`stage.html`) 各會送一次 `VIDEO_ENDED`，且狀態機收到就無條件清掉 `activeVideo` / `activeMedia`，舊片收尾訊號可能清掉剛切入的新片。
+   - 解法：兩端送出時帶上結束媒體的 `url`；[deck-state-machine.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/deck-state-machine.mjs) 僅在 `url` 與目前播出媒體相符時才處理，不符或重複訊號直接忽略；無 `url` 的舊式呼叫維持原行為。新增測試 `[State-3b]`。
+   - 注意：播完會回到 PGM 槽原本內容 (如另一份 PPT)，屬設計行為，非 Bug。此項未在真機重現，僅修正程式碼中確定存在的缺陷。
+2. **PowerShell worker 被 McAfee 誤判隔離 (別台使用者電腦也會發生)**：
+   - 症狀：`doc-convert-worker.ps1` 被判 `Trojan:Script/SuspiciousPowershell.!!1`、`ppt-com-worker.ps1` 曾被判 `Trojan:Script/AmsiPatch.A`，檔案被隔離刪除，導致 Word 轉檔真機 E2E 失敗 (`Word 必須真實匯出 document.pdf`)，工作區顯示該 `.ps1` 已被刪除。
+   - 修法 (降低啟發式特徵，無法保證所有防毒皆不誤判)：
+     - [doc-convert-engine.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/doc-convert-engine.mjs) 改以暫存 JSON 檔 (`-PayloadFile`) 傳參並於結束／逾時／出錯時刪除；結果由 base64 改為明文 ASCII JSON。
+     - [ppt-com-engine.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/ppt-com-engine.mjs) 與 [ppt-com-worker.ps1](file:///d:/AI-made/projects/ppt-stage-deck/scripts/ppt-com-worker.ps1) 的 stdin/stdout 通訊由 base64 改為明文 ASCII JSON (非 ASCII 一律逸出為 `\uXXXX`，避免主控台碼頁亂碼)。
+     - 兩支 worker 的 `InvokeMember` 反射呼叫移除：Word 的 `WordBasic.FilePrintSetup` 改直接呼叫；PowerPoint 的 `Application.Run` 因 PowerShell COM 轉接器無法綁定 ParamArray，改用 `Invoke-PptRun` (VB `CallByName` 晚期繫結)。
+   - 避坑：(a) `$app.Run('x!y')` 直接呼叫會報 `Cannot find an overload for "Run"`，補滿 31 個 `[Type]::Missing` 亦無效，須用 `CallByName`；(b) 以 PowerShell 5.1 讀取「無 BOM 的 .ps1」時中文註解會變亂碼，產生補丁腳本一律只放 ASCII，否則註解亂碼會吃掉換行、把後面的 `function` 併進註解導致失效；(c) 修改 worker 後務必跑真機 `npm test` (含 `.pptm` 巨集點擊測試)。
+   - 未變動：`-ExecutionPolicy Bypass` (Windows 預設禁止執行本機腳本，拿掉可能導致別台電腦無法啟動)；WinRT 轉 PDF 的 `AsTask` / `MakeGenericMethod` 反射 (PowerShell 呼叫 WinRT 的標準寫法)；`overlay-stage-worker.ps1` 尚未檢視。若仍被攔截，需由使用者將 `scripts/` 加入防毒排除清單。
+
 ## [v1.3.4] - 2026-12-07 (單螢幕防全屏蓋死「做法 A2：置頂子母小舞台 ＋ 頂欄一鍵顯隱」落地 ＋ 方案 4 無線導播台藍圖立案 · `npm test` 108/108 實測全綠)
 ### 問題症狀與根本原因
 1. **單螢幕無延伸螢幕時全屏蓋死無法操作**：

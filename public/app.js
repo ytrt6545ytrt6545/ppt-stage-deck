@@ -4018,7 +4018,7 @@ function bindEvents() {
     });
 
     pgmVideoPlayerEl.addEventListener('ended', () => {
-      dispatchAction('VIDEO_ENDED');
+      dispatchAction('VIDEO_ENDED', { url: pgmVideoPlayerEl.dataset.rawUrl || null });
     });
   }
 

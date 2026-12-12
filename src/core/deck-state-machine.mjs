@@ -1477,6 +1477,12 @@ export class DeckStateMachine {
 
       case DECK_ACTIONS.STOP_VIDEO:
       case DECK_ACTIONS.VIDEO_ENDED: {
+        // 防重複觸發與競態：結束訊號帶 url 時，僅當它仍是當前播出媒體才生效
+        // (PGM 預覽與 /stage 會各送一次；舊片收尾訊號不得清掉剛切入的新片)
+        if (typeof safePayload.url === 'string' && safePayload.url) {
+          const curUrl = this.state.activeVideo?.url ?? this.state.activeMedia?.url ?? null;
+          if (curUrl !== safePayload.url) break;
+        }
         this.state.activeVideo = null;
         this.state.activeMedia = null;
         if (this.state.isBlackScreen) {

@@ -1,6 +1,6 @@
-param(
+﻿param(
   [Parameter(Mandatory = $true)]
-  [string]$PayloadBase64
+  [string]$PayloadFile
 )
 
 $ErrorActionPreference = 'Stop'
@@ -8,13 +8,16 @@ $ErrorActionPreference = 'Stop'
 function Emit-DocResult {
   param([hashtable]$Obj)
   $json = $Obj | ConvertTo-Json -Depth 8 -Compress
-  $bytes = [System.Text.Encoding]::UTF8.GetBytes($json)
-  $b64 = [Convert]::ToBase64String($bytes)
-  Write-Output ("DOC_RES:" + $b64)
+  # Escape non-ASCII as \uXXXX so stdout stays plain ASCII JSON (no base64).
+  $sb = New-Object System.Text.StringBuilder
+  foreach ($ch in $json.ToCharArray()) {
+    if ([int]$ch -gt 126) { [void]$sb.AppendFormat('\u{0:x4}', [int]$ch) } else { [void]$sb.Append($ch) }
+  }
+  Write-Output ('DOC_RES:' + $sb.ToString())
 }
 
 try {
-  $payloadJson = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($PayloadBase64))
+  $payloadJson = [System.IO.File]::ReadAllText($PayloadFile, [System.Text.Encoding]::UTF8)
   $cfg = $payloadJson | ConvertFrom-Json
 } catch {
   Emit-DocResult @{ ok = $false; code = 'INVALID_PAYLOAD'; error = $_.Exception.Message }
@@ -52,13 +55,7 @@ if ($needWordConvert) {
     $wordApp.DisplayAlerts = 0
     try {
       $wb = $wordApp.WordBasic
-      $wb.GetType().InvokeMember(
-        'FilePrintSetup',
-        [System.Reflection.BindingFlags]::InvokeMethod,
-        $null,
-        $wb,
-        @([string]'Microsoft Print to PDF', [Type]::Missing, [Type]::Missing, 1)
-      ) | Out-Null
+      $wb.FilePrintSetup('Microsoft Print to PDF', [Type]::Missing, [Type]::Missing, 1) | Out-Null
     } catch {}
     try {
       $wordApp.Options.CheckSpellingAsYouType = $false

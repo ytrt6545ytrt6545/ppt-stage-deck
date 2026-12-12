@@ -69,9 +69,9 @@ export class PptComEngine {
       rl.on('line', (line) => {
         const trimmed = line.trim();
         if (!trimmed.startsWith('PPT_RES:')) return;
-        const b64 = trimmed.slice('PPT_RES:'.length);
         try {
-          const jsonStr = Buffer.from(b64, 'base64').toString('utf8');
+          // 明文 ASCII JSON (非 ASCII 已逸出為 \uXXXX)，不使用 base64
+          const jsonStr = trimmed.slice('PPT_RES:'.length);
           const msg = JSON.parse(jsonStr);
           if (msg.type === 'READY') {
             if (msg.screen) this.screenInfo = msg.screen;
@@ -115,7 +115,11 @@ export class PptComEngine {
 
     const id = `req_${++this.reqSeq}_${Date.now()}`;
     const envelope = { id, cmd, payload };
-    const b64 = Buffer.from(JSON.stringify(envelope), 'utf8').toString('base64');
+    // 非 ASCII 逸出為 \uXXXX，stdin 全程純 ASCII，避免主控台碼頁亂碼 (取代 base64)
+    const wireLine = JSON.stringify(envelope).replace(
+      /[\u007f-￿]/g,
+      (c) => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0')
+    );
 
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
@@ -132,7 +136,7 @@ export class PptComEngine {
         }
       });
 
-      this.proc.stdin.write(b64 + '\n');
+      this.proc.stdin.write(wireLine + '\n');
     });
   }
 

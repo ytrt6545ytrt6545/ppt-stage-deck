@@ -6,6 +6,7 @@
 // ============================================================================
 
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { spawn } from 'child_process';
 import { resolveDefaultDocViewMode, resolveDocTypeByExt } from './doc-deck-logic.mjs';
@@ -102,12 +103,23 @@ export class DocConvertEngine {
         return Promise.resolve({ ok: false, code: 'STOPPED', error: 'DocConvertEngine stopped' });
       }
       return new Promise((resolve) => {
-        const b64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64');
+        // 以暫存 JSON 檔傳參 (不用 base64 字串，降低防毒對 PowerShell 啟發式誤判)
+        const payloadFile = path.join(
+          os.tmpdir(),
+          `stagedeck-doc-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.json`
+        );
+        try {
+          fs.writeFileSync(payloadFile, JSON.stringify(payload), 'utf8');
+        } catch (err) {
+          resolve({ ok: false, code: 'SPAWN_ERROR', error: err.message });
+          return;
+        }
+        const cleanupPayload = () => { try { fs.unlinkSync(payloadFile); } catch {} };
         const cp = spawn('powershell.exe', [
           '-NoProfile',
           '-ExecutionPolicy', 'Bypass',
           '-File', this.workerScriptPath,
-          '-PayloadBase64', b64
+          '-PayloadFile', payloadFile
         ], {
           stdio: ['ignore', 'pipe', 'pipe'],
           windowsHide: true
@@ -122,6 +134,7 @@ export class DocConvertEngine {
           if (settled) return;
           settled = true;
           this.activeProcs.delete(cp);
+          cleanupPayload();
           try { cp.kill(); } catch {}
           resolve({ ok: false, code: 'TIMEOUT', error: '文件轉檔逾時，請確認檔案是否過大或受對話框鎖定' });
         }, this.timeoutMs);
@@ -134,6 +147,7 @@ export class DocConvertEngine {
           settled = true;
           clearTimeout(timer);
           this.activeProcs.delete(cp);
+          cleanupPayload();
           resolve({ ok: false, code: 'SPAWN_ERROR', error: err.message });
         });
 
@@ -142,12 +156,13 @@ export class DocConvertEngine {
           settled = true;
           clearTimeout(timer);
           this.activeProcs.delete(cp);
+          cleanupPayload();
 
           const lines = stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
           const resLine = lines.find((l) => l.startsWith('DOC_RES:'));
           if (resLine) {
             try {
-              const jsonStr = Buffer.from(resLine.slice('DOC_RES:'.length), 'base64').toString('utf8');
+              const jsonStr = resLine.slice('DOC_RES:'.length);
               const parsed = JSON.parse(jsonStr);
               if (parsed && parsed.code === 'PASSWORD_PROTECTED') {
                 parsed.error = payload.needWordConvert

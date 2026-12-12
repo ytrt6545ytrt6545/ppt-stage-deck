@@ -339,6 +339,7 @@
     });
 
     async function notifyMediaEnded() {
+      const endedUrl = currentVideoUrl || currentAudioUrl || null;
       currentVideoUrl = null;
       currentAudioUrl = null;
       videoEl.style.display = 'none';
@@ -346,7 +347,7 @@
         await fetch('/api/action', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: 'VIDEO_ENDED' })
+          body: JSON.stringify({ action: 'VIDEO_ENDED', payload: { url: endedUrl } })
         });
       } catch {}
     }
