@@ -6,7 +6,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { AMRTF_SERIES_CATALOG, AMRTF_BASE_URL } from './amrtf-series-catalog.mjs';
-import { parseCatalogHtml } from './amrtf-lesson-logic.mjs';
+import { parseCatalogHtml, parseSlugCatalogHtml } from './amrtf-lesson-logic.mjs';
 
 export const AMRTF_LESSON_TTL_MS = 6 * 60 * 60 * 1000;
 
@@ -16,11 +16,19 @@ export const AMRTF_LESSON_SEED = Object.freeze({
   'eight-verses': 2, 'gl-nanputuo': 320, 'gl-fengshan': 72, 'nv-1991': 160, 'nv-2000': 40
 });
 
+// 代號型系列（功德花海）的內建作品清單（2026-12 實測官網目錄）
+export const AMRTF_WORK_SEED = Object.freeze({
+  blossoming: Object.freeze([
+    Object.freeze({ code: 'b000365-1', title: '般若心咒釋（一）' }),
+    Object.freeze({ code: 'b000163', title: '宗喀巴大師覆擦科本波語王名稱書淺釋' })
+  ])
+});
+
 const TEACHER_DIR = { '真如老師': 'course-master-zhenru', '日常老和尚': 'course-master-jihchang' };
 
-/** 系列目錄頁網址；功德花海（slug 模式）無目錄 → null */
+/** 系列目錄頁網址 */
 export function getCatalogUrl(series) {
-  if (!series || series.mode === 'slug') return null;
+  if (!series) return null;
   const dir = TEACHER_DIR[series.teacher];
   if (!dir) return null;
   const slug = String(series.slugPrefix).replace(/-$/, '');
@@ -76,6 +84,22 @@ export class AmrtfLessonRegistry {
       return { seriesId, supported: false, latestN: null, total: 0, fetchedAt: null, fresh: false, source: 'none' };
     }
     const rec = this.data.series[seriesId];
+    if (series.mode === 'slug') {
+      const cached = Boolean(rec?.works?.length);
+      const works = cached ? rec.works : [...(AMRTF_WORK_SEED[seriesId] || [])];
+      const age = this.now() - (rec?.fetchedAt || 0);
+      return {
+        seriesId,
+        supported: true,
+        latestN: null,
+        total: works.length,
+        works,
+        fetchedAt: cached ? rec.fetchedAt : null,
+        fresh: cached && age >= 0 && age < this.ttlMs,
+        source: cached ? 'cache' : 'seed',
+        lastError: rec?.lastError || ''
+      };
+    }
     if (rec && Number.isFinite(rec.latestN)) {
       const age = this.now() - (rec.fetchedAt || 0);
       const info = {
@@ -130,15 +154,21 @@ export class AmrtfLessonRegistry {
       const res = await this.fetchImpl(url, { signal: ctrl.signal, headers: { 'Accept': 'text/html' } });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const html = await res.text();
-      const parsed = parseCatalogHtml(html, series);
-      if (!parsed.lessons.length || parsed.latestN === null) throw new Error('目錄頁解析不到講次（官網版型可能已更動）');
-      this.data.series[series.id] = {
-        fetchedAt: this.now(),
-        latestN: parsed.latestN,
-        total: parsed.total,
-        lessons: parsed.lessons,
-        lastError: ''
-      };
+      if (series.mode === 'slug') {
+        const works = parseSlugCatalogHtml(html, series);
+        if (!works.length) throw new Error('目錄頁解析不到作品（官網版型可能已更動）');
+        this.data.series[series.id] = { fetchedAt: this.now(), works, total: works.length, lastError: '' };
+      } else {
+        const parsed = parseCatalogHtml(html, series);
+        if (!parsed.lessons.length || parsed.latestN === null) throw new Error('目錄頁解析不到講次（官網版型可能已更動）');
+        this.data.series[series.id] = {
+          fetchedAt: this.now(),
+          latestN: parsed.latestN,
+          total: parsed.total,
+          lessons: parsed.lessons,
+          lastError: ''
+        };
+      }
     } catch (err) {
       const prev = this.data.series[series.id] || {};
       this.data.series[series.id] = { ...prev, lastError: String(err?.message || err).slice(0, 160) };

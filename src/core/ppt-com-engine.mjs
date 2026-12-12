@@ -35,6 +35,13 @@ export class PptComEngine {
     this.mockHotspots = [];
     this.clickHistory = [];
     this.pipVisible = true;
+    this.lastScans = new Map();
+    this.lastSlots = null;
+    this.lastStageMode = null;
+    this.lastPip = null;
+    this.needsReplay = false;
+    this.replaying = false;
+    this.recycleCount = 0;
   }
 
   async start() {
@@ -112,6 +119,12 @@ export class PptComEngine {
     if (!this.proc || !this.proc.stdin.writable) {
       return { ok: false, error: 'PowerPoint worker not writable' };
     }
+    if (this.needsReplay && !this.replaying) {
+      await this._replayState();
+      if (!this.proc || !this.proc.stdin.writable) {
+        return { ok: false, error: 'PowerPoint worker not writable' };
+      }
+    }
 
     const id = `req_${++this.reqSeq}_${Date.now()}`;
     const envelope = { id, cmd, payload };
@@ -121,11 +134,16 @@ export class PptComEngine {
       (c) => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0')
     );
 
+    this._rememberState(cmd, payload);
+
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
         if (this.pending.has(id)) {
           this.pending.delete(id);
           resolve({ ok: false, error: `Command ${cmd} timed out` });
+          // Watchdog: 單執行緒 worker 卡在 COM 呼叫（如含計時器巨集 / 被遮住的對話框）時，
+          // 後續指令全部排隊失效，必須重啟 worker。SHUTDOWN 除外。
+          if (cmd !== 'SHUTDOWN') this._recycleWorker(cmd);
         }
       }, timeoutMs);
 
@@ -138,6 +156,48 @@ export class PptComEngine {
 
       this.proc.stdin.write(wireLine + '\n');
     });
+  }
+
+  _rememberState(cmd, payload) {
+    if (this.replaying) return;
+    if (cmd === 'SCAN_AND_EXPORT') {
+      const key = `${payload.slidesDir}|${payload.previewsDir}`;
+      this.lastScans.set(key, { slidesDir: payload.slidesDir, previewsDir: payload.previewsDir });
+    } else if (cmd === 'SET_SLOTS') {
+      this.lastSlots = { ...payload };
+    } else if (cmd === 'SET_STAGE_MODE') {
+      this.lastStageMode = payload.mode;
+    } else if (cmd === 'SET_PIP_VISIBILITY') {
+      this.lastPip = payload.visible;
+    }
+  }
+
+  _recycleWorker(reason) {
+    const proc = this.proc;
+    if (!proc) return;
+    console.error(`[PptComEngine] Watchdog: ${reason} timed out, restarting PowerPoint worker`);
+    this.needsReplay = true;
+    this.recycleCount += 1;
+    try { this.rl?.close(); } catch {}
+    try { proc.kill(); } catch {}
+    // exit handler 會清空 pending / proc / readyPromise
+  }
+
+  async _replayState() {
+    this.needsReplay = false;
+    this.replaying = true;
+    try {
+      for (const s of this.lastScans.values()) {
+        await this.sendCommand('SCAN_AND_EXPORT', s, 90000);
+      }
+      if (this.lastSlots) await this.sendCommand('SET_SLOTS', { ...this.lastSlots, pgmSlide: null, pvwSlide: null }, 15000);
+      if (this.lastStageMode) await this.sendCommand('SET_STAGE_MODE', { mode: this.lastStageMode }, 15000);
+      if (this.lastPip !== null) await this.sendCommand('SET_PIP_VISIBILITY', { visible: this.lastPip }, 10000);
+    } catch {
+      // 復原失敗不阻擋後續指令
+    } finally {
+      this.replaying = false;
+    }
   }
 
   async scanAndExport({ slidesDir, previewsDir }) {

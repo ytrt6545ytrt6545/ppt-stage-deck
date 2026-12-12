@@ -17,6 +17,7 @@ export class OverlayStageEngine {
     this.reqSeq = 0;
     this.pending = new Map();
     this.readyPromise = null;
+    this.hwnd = 0;
     this.lastSynced = {
       overlays: [],
       isBlackScreen: false,
@@ -70,6 +71,7 @@ export class OverlayStageEngine {
           const msg = JSON.parse(jsonStr);
           if (msg.type === 'READY') {
             if (msg.bounds) this.screenInfo = msg.bounds;
+            this.hwnd = Number(msg.hwnd) || 0;
             resolve(this.screenInfo);
             return;
           }
@@ -88,6 +90,7 @@ export class OverlayStageEngine {
         this.pending.clear();
         this.proc = null;
         this.readyPromise = null;
+        this.hwnd = 0;
       });
     });
 
@@ -135,7 +138,8 @@ export class OverlayStageEngine {
     const enriched = safeOverlays.map((ov) => ({
       ...ov,
       weekdayLabels,
-      pausedLabel: '已暫停'
+      pausedLabel: '已暫停',
+      targetLabel: '目標'
     }));
     this.lastSynced = {
       overlays: enriched,
@@ -160,6 +164,11 @@ export class OverlayStageEngine {
       return { ok: true, mock: true, bounds: this.screenInfo };
     }
     return this.sendCommand('SET_BOUNDS', { screen: this.screenInfo });
+  }
+
+  /** 疊加層視窗控制代碼（未啟動時為 0），供播出視窗排在它正下方 */
+  getStackHwnd() {
+    return this.hwnd;
   }
 
   async ensureTopmost() {

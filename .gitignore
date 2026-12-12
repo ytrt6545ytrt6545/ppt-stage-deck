@@ -38,6 +38,8 @@ assets/amrtf-cues/*
 !assets/amrtf-cues/.gitkeep
 assets/overlay-cues/*
 !assets/overlay-cues/.gitkeep
+assets/overlay-user/*
+!assets/overlay-user/.gitkeep
 assets/web-cues/*
 !assets/web-cues/.gitkeep
 assets/recordings/*
@@ -57,3 +59,11 @@ test/fixtures/videos/*.mp4
 test/fixtures/videos/*.mov
 test/fixtures/videos/*.mkv
 test/fixtures/videos/*.avi
+
+# overlay fonts are downloaded from the app, not committed (licenses stay)
+public/fonts/**/*.ttf
+public/fonts/**/*.otf
+public/fonts/**/*.part
+
+# local tool state
+.omc/

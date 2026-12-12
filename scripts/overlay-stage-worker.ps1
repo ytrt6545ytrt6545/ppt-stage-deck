@@ -389,6 +389,9 @@ function Compute-OverlayStrings($ov) {
         $sub = ""
         if ($paused) {
             $sub = if (-not [string]::IsNullOrWhiteSpace([string]$ov.pausedLabel)) { [string]$ov.pausedLabel } else { "PAUSED" }
+        } elseif ($null -ne $cd -and $cd.mode -eq "targetTime" -and $remMs -gt 0) {
+            $label = if (-not [string]::IsNullOrWhiteSpace([string]$ov.targetLabel)) { [string]$ov.targetLabel } else { "->" }
+            $sub = ("{0} {1}" -f $label, [string]$cd.targetTimeHHmm)
         }
         return @{ main = $main; sub = $sub }
     }
@@ -473,6 +476,65 @@ if ($script:overlayHwnd -ne [IntPtr]::Zero) {
     [OvlWin32]::ShowWindow($script:overlayHwnd, 0) | Out-Null
 }
 
+# ---- fonts / layouts / backdrops (numbers come from src/core/overlay-design.mjs) ----
+$script:backdropCache = @{}
+function Get-BackdropBitmap($path) {
+    if ([string]::IsNullOrWhiteSpace($path) -or -not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
+    if (-not $script:backdropCache.ContainsKey($path)) {
+        try {
+            $bmp = New-Object System.Windows.Media.Imaging.BitmapImage
+            $bmp.BeginInit()
+            $bmp.CacheOption = [System.Windows.Media.Imaging.BitmapCacheOption]::OnLoad
+            $bmp.UriSource = New-Object System.Uri($path)
+            $bmp.EndInit()
+            $bmp.Freeze()
+            $script:backdropCache[$path] = $bmp
+        } catch { return $null }
+    }
+    return $script:backdropCache[$path]
+}
+
+function New-OverlayFont($uri) {
+    $names = "Microsoft JhengHei UI, Segoe UI, Arial"
+    if (-not [string]::IsNullOrWhiteSpace($uri)) { $names = "$uri, $names" }
+    return New-Object System.Windows.Media.FontFamily($names)
+}
+
+# Mirrors fitMainSize() in overlay-design.mjs
+function Get-FitMainSize([string]$text, $sd) {
+    $em = [double]$sd.emWidth
+    $ems = 0.0
+    foreach ($c in $text.ToCharArray()) {
+        if ([int]$c -ge 0x2E80) { $ems += 1.0 } elseif ($c -eq ':') { $ems += $em * 0.5 } else { $ems += $em }
+    }
+    $ratio = if ($sd.layout -eq "ring") { 0.7 } else { 0.84 }
+    return [Math]::Min([double]$sd.spec.main, ([double]$sd.spec.w * $ratio) / [Math]::Max(0.5, $ems))
+}
+
+function Get-RingFraction($ov) {
+    $cd = $ov.countdownConfig
+    if ([string]$ov.kind -ne "countdown" -or $null -eq $cd -or [double]$cd.totalMs -le 0) { return 1.0 }
+    $rem = if ([bool]$cd.paused) { [double]$cd.remainingMsWhenPaused } else { [double]$cd.endsAtMs - [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
+    return [Math]::Max(0.0, [Math]::Min(1.0, $rem / [double]$cd.totalMs))
+}
+
+function New-ArcGeometry([double]$size, [double]$fraction) {
+    $c = $size / 2.0
+    $r = $size * 0.47
+    $sweep = [Math]::Max(0.0, [Math]::Min(0.9999, $fraction)) * 2.0 * [Math]::PI
+    $fig = New-Object System.Windows.Media.PathFigure
+    $fig.StartPoint = New-Object System.Windows.Point($c, ($c - $r))
+    $seg = New-Object System.Windows.Media.ArcSegment
+    $seg.Point = New-Object System.Windows.Point(($c + $r * [Math]::Sin($sweep)), ($c - $r * [Math]::Cos($sweep)))
+    $seg.Size = New-Object System.Windows.Size($r, $r)
+    $seg.IsLargeArc = ($sweep -gt [Math]::PI)
+    $seg.SweepDirection = [System.Windows.Media.SweepDirection]::Clockwise
+    $fig.Segments.Add($seg)
+    $geo = New-Object System.Windows.Media.PathGeometry
+    $geo.Figures.Add($fig)
+    return $geo
+}
+
 function Render-OverlayCanvas {
     $script:canvas.Children.Clear()
     $script:dynamicNodes = @{}
@@ -519,9 +581,14 @@ function Render-OverlayCanvas {
     $script:lastDipH = $ch
     $baseUnit = $cw / 1920.0
 
+    $visibleList = @($visibleList | Where-Object { $_.stageDesign.layout -eq "hero" }) + @($visibleList | Where-Object { $_.stageDesign.layout -ne "hero" })
+
     foreach ($ov in $visibleList) {
         $scale = if ($null -ne $ov.scale) { [double]$ov.scale } else { 1.0 }
         $scale = [Math]::Max(0.5, [Math]::Min(2.5, $scale))
+        $sd = $ov.stageDesign
+        $layout = if ($null -ne $sd -and $null -ne $sd.layout) { [string]$sd.layout } else { "box" }
+        if ($layout -eq "hero") { $scale = 1.0 }
         $u = $baseUnit * $scale
         $theme = Get-ThemeColors ([string]$ov.theme)
         $strs = Compute-OverlayStrings $ov
@@ -624,13 +691,28 @@ function Render-OverlayCanvas {
         $mainTb = New-Object System.Windows.Controls.TextBlock
         $mainTb.Text = [string]$strs.main
         $mainTb.Foreground = Parse-HexBrush $theme.title "#FFFFFF"
-        $mainTb.FontFamily = New-Object System.Windows.Media.FontFamily("Microsoft JhengHei UI, Segoe UI, Arial")
+        $mainTb.FontFamily = New-OverlayFont ([string]$sd.fontUri)
         $mainTb.FontWeight = [System.Windows.FontWeights]::Bold
         $mainTb.TextAlignment = $alignMode
         $mainTb.TextWrapping = [System.Windows.TextWrapping]::Wrap
         $mainTb.FontSize = if ($kind -eq "clock") { [Math]::Max(8, 46 * $u) } elseif ($kind -eq "countdown") { [Math]::Max(9, 56 * $u) } else { [Math]::Max(7, 42 * $u) }
         if ($kind -eq "clock" -or $kind -eq "countdown") {
             [System.Windows.Documents.Typography]::SetNumeralAlignment($mainTb, [System.Windows.FontNumeralAlignment]::Tabular)
+        }
+        if (-not [string]::IsNullOrWhiteSpace([string]$sd.heading)) {
+            $headTb = New-Object System.Windows.Controls.TextBlock
+            $headTb.Text = [string]$sd.heading
+            $headTb.Foreground = Parse-HexBrush $theme.title "#FFFFFF"
+            $headTb.FontFamily = New-OverlayFont ([string]$sd.headingFontUri)
+            $headTb.FontWeight = [System.Windows.FontWeights]::Bold
+            $headTb.TextAlignment = $alignMode
+            $headSize = if ($layout -eq "box") { 22.0 } else { [double]$sd.spec.heading }
+            $headTb.FontSize = [Math]::Max(5, $headSize * $u)
+            $stack.Children.Add($headTb) | Out-Null
+        }
+        if ($layout -ne "box") {
+            $mainTb.TextWrapping = [System.Windows.TextWrapping]::NoWrap
+            $mainTb.FontSize = [Math]::Max(5, (Get-FitMainSize ([string]$strs.main) $sd) * $u)
         }
         $stack.Children.Add($mainTb) | Out-Null
 
@@ -639,16 +721,74 @@ function Render-OverlayCanvas {
             $subTb = New-Object System.Windows.Controls.TextBlock
             $subTb.Text = [string]$strs.sub
             $subTb.Foreground = Parse-HexBrush $theme.sub "#D4D4D8"
-            $subTb.FontFamily = New-Object System.Windows.Media.FontFamily("Microsoft JhengHei UI, Segoe UI, Arial")
+            $subTb.FontFamily = New-OverlayFont ([string]$sd.headingFontUri)
             $subTb.FontWeight = [System.Windows.FontWeights]::SemiBold
             $subTb.TextAlignment = $alignMode
             $subTb.TextWrapping = [System.Windows.TextWrapping]::Wrap
             $subTb.Margin = New-Object System.Windows.Thickness(0, [Math]::Max(2, 4 * $u), 0, 0)
             $subTb.FontSize = if ($kind -eq "card") { [Math]::Max(6, 26 * $u) } else { [Math]::Max(5, 20 * $u) }
+            if ($layout -ne "box") { $subTb.FontSize = [Math]::Max(5, [double]$sd.spec.sub * $u) }
             $stack.Children.Add($subTb) | Out-Null
         }
 
-        $border.Child = $stack
+        $arc = $null
+        $ringSize = 0.0
+        if ($layout -eq "box") {
+            $border.Child = $stack
+        } else {
+            $boxW = if ($layout -eq "hero") { $cw } else { [double]$sd.spec.w * $u }
+            $boxH = if ($layout -eq "hero") { $ch } else { [double]$sd.spec.h * $u }
+            $border.Width = $boxW
+            $border.Height = $boxH
+            $border.MaxWidth = $cw
+            $border.Padding = New-Object System.Windows.Thickness(0)
+            $stack.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+            $stack.HorizontalAlignment = [System.Windows.HorizontalAlignment]::Center
+            if ($layout -eq "hero") {
+                $border.CornerRadius = New-Object System.Windows.CornerRadius(0)
+                $border.BorderThickness = New-Object System.Windows.Thickness(0)
+                $border.Effect = $null
+            }
+            $bmp = Get-BackdropBitmap ([string]$sd.backdropPath)
+            if ($null -ne $bmp) {
+                $brush = New-Object System.Windows.Media.ImageBrush($bmp)
+                $brush.Stretch = if ($layout -eq "plaque") { [System.Windows.Media.Stretch]::Fill } else { [System.Windows.Media.Stretch]::UniformToFill }
+                $border.Background = $brush
+                $border.BorderThickness = New-Object System.Windows.Thickness(0)
+                $border.Effect = $null
+                if ([string]$sd.backdrop -like "/*") {
+                    $glow = New-Object System.Windows.Media.Effects.DropShadowEffect
+                    $glow.Color = [System.Windows.Media.Colors]::Black
+                    $glow.BlurRadius = [Math]::Max(4, 12 * $u)
+                    $glow.ShadowDepth = [Math]::Max(1, 2 * $u)
+                    $stack.Effect = $glow
+                }
+            }
+            if ($layout -eq "ring") {
+                $ringSize = $boxW
+                $border.CornerRadius = New-Object System.Windows.CornerRadius($boxW / 2.0)
+                $border.BorderThickness = New-Object System.Windows.Thickness(0)
+                $grid = New-Object System.Windows.Controls.Grid
+                $track = New-Object System.Windows.Shapes.Ellipse
+                $track.Width = $boxW * 0.94 + 12 * $u
+                $track.Height = $track.Width
+                $track.Stroke = Parse-HexBrush $theme.title "#FFFFFF"
+                $track.StrokeThickness = 12 * $u
+                $track.Opacity = 0.18
+                $grid.Children.Add($track) | Out-Null
+                $arc = New-Object System.Windows.Shapes.Path
+                $arc.Stroke = Parse-HexBrush $theme.title "#FFFFFF"
+                $arc.StrokeThickness = 16 * $u
+                $arc.StrokeStartLineCap = [System.Windows.Media.PenLineCap]::Round
+                $arc.StrokeEndLineCap = [System.Windows.Media.PenLineCap]::Round
+                $arc.Data = New-ArcGeometry $boxW (Get-RingFraction $ov)
+                $grid.Children.Add($arc) | Out-Null
+                $grid.Children.Add($stack) | Out-Null
+                $border.Child = $grid
+            } else {
+                $border.Child = $stack
+            }
+        }
         $border.Measure([System.Windows.Size]::new($cw, $ch))
         $desired = $border.DesiredSize
 
@@ -684,6 +824,11 @@ function Render-OverlayCanvas {
                 ch = $ch
                 lastWidth = [double]$desired.Width
                 lastHeight = [double]$desired.Height
+                sd = $sd
+                layout = $layout
+                u = $u
+                arc = $arc
+                ringSize = $ringSize
             }
         }
     }
@@ -705,6 +850,12 @@ function Update-DynamicOverlayTexts {
             return
         }
         $entry.mainTb.Text = $newMain
+        if ($entry.layout -ne "box") {
+            $entry.mainTb.FontSize = [Math]::Max(5, (Get-FitMainSize $newMain $entry.sd) * $entry.u)
+        }
+        if ($null -ne $entry.arc) {
+            $entry.arc.Data = New-ArcGeometry $entry.ringSize (Get-RingFraction $entry.ov)
+        }
         if ($null -ne $entry.subTb) {
             $entry.subTb.Text = $newSub
         }

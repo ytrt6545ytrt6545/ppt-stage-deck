@@ -116,6 +116,56 @@ public class PptWin32 {
         return (exact != IntPtr.Zero) ? exact : anyScreen;
     }
 
+    [DllImport("user32.dll")] public static extern int GetSystemMetrics(int nIndex);
+
+    private static bool IsPptProcessWindow(IntPtr h) {
+        uint pid;
+        GetWindowThreadProcessId(h, out pid);
+        try {
+            return System.Diagnostics.Process.GetProcessById((int)pid).ProcessName.Equals("POWERPNT", StringComparison.OrdinalIgnoreCase);
+        } catch { return false; }
+    }
+
+    // A PowerPoint modal dialog (macro MsgBox, security prompt...) hidden under the stage window
+    // freezes every COM call. Raise any such dialog above topmost stage windows (and pull it onto
+    // the primary monitor if it sits elsewhere) so the operator can see and answer it.
+    public static void RescuePptDialogs() {
+        EnumWindows(delegate (IntPtr h, IntPtr l) {
+            if (!IsWindowVisible(h)) return true;
+            StringBuilder cb = new StringBuilder(64);
+            GetClassName(h, cb, 64);
+            string c = cb.ToString();
+            if (c != "#32770" && !c.StartsWith("bosa_sdm")) return true;
+            if (!IsPptProcessWindow(h)) return true;
+            RECT rc;
+            if (!GetWindowRect(h, out rc)) return true;
+            int sw = GetSystemMetrics(0);
+            int sh = GetSystemMetrics(1);
+            int w = rc.Right - rc.Left;
+            int ht = rc.Bottom - rc.Top;
+            bool onPrimary = rc.Right > 0 && rc.Left < sw && rc.Bottom > 0 && rc.Top < sh;
+            if (onPrimary) {
+                SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            } else {
+                SetWindowPos(h, HWND_TOPMOST, (sw - w) / 2, (sh - ht) / 2, 0, 0, SWP_NOSIZE | SWP_SHOWWINDOW);
+            }
+            return true;
+        }, IntPtr.Zero);
+    }
+
+    private static System.Threading.Thread rescueThread;
+    public static void StartDialogRescue() {
+        if (rescueThread != null) return;
+        rescueThread = new System.Threading.Thread(delegate () {
+            while (true) {
+                try { RescuePptDialogs(); } catch { }
+                System.Threading.Thread.Sleep(1000);
+            }
+        });
+        rescueThread.IsBackground = true;
+        rescueThread.Start();
+    }
+
     public static void HideAllSlideShows() {
         EnumWindows(delegate (IntPtr h, IntPtr l) {
             StringBuilder cb = new StringBuilder(64);
@@ -230,6 +280,7 @@ try {
 catch {
     [PptWin32]::SetProcessDPIAware() | Out-Null
 }
+[PptWin32]::StartDialogRescue()
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName Microsoft.VisualBasic
@@ -238,6 +289,40 @@ Add-Type -AssemblyName Microsoft.VisualBasic
 # Use VB CallByName (late binding) instead of System.Reflection InvokeMember.
 function Invoke-PptRun($app, [string]$macroRef) {
     return [Microsoft.VisualBasic.Interaction]::CallByName($app, 'Run', [Microsoft.VisualBasic.CallType]::Method, $macroRef)
+}
+
+# Hang-safe macro runner: Application.Run blocks until the macro returns. Macros with loops,
+# timers or MsgBox would freeze this single-threaded worker forever. Run it on a separate STA
+# runspace and give up waiting after $timeoutMs (the macro keeps running inside PowerPoint).
+$script:hungMacroRuns = 0
+function Invoke-PptRunSafe($app, [string]$macroRef, [int]$timeoutMs = 6000) {
+    $rs = [runspacefactory]::CreateRunspace()
+    $rs.ApartmentState = [System.Threading.ApartmentState]::STA
+    $rs.Open()
+    $ps = [powershell]::Create()
+    $ps.Runspace = $rs
+    [void]$ps.AddScript({
+        param($ref)
+        Add-Type -AssemblyName Microsoft.VisualBasic
+        $a = [System.Runtime.InteropServices.Marshal]::GetActiveObject('PowerPoint.Application')
+        [Microsoft.VisualBasic.Interaction]::CallByName($a, 'Run', [Microsoft.VisualBasic.CallType]::Method, $ref) | Out-Null
+    }).AddArgument($macroRef)
+    $ar = $ps.BeginInvoke()
+    if ($ar.AsyncWaitHandle.WaitOne($timeoutMs)) {
+        try {
+            $ps.EndInvoke($ar) | Out-Null
+        }
+        finally {
+            $ps.Dispose()
+            $rs.Dispose()
+        }
+        return $true
+    }
+    # Timed out: leave the runspace alone (disposing would block on the hung call) and move on.
+    $script:hungMacroRuns++
+    [Console]::Error.WriteLine("Macro run timed out after ${timeoutMs}ms: $macroRef")
+    [PptWin32]::RescuePptDialogs()
+    return $true
 }
 
 $script:globalPreviewsDir = ""
@@ -666,7 +751,7 @@ function Stop-DeckMacros($entry) {
     foreach ($stopName in @("StopClockForCurrentPresentation", "StopAllTimers")) {
         try {
             $ref = "$presName!$stopName"
-            Invoke-PptRun $app ([string]$ref) | Out-Null
+            Invoke-PptRunSafe $app ([string]$ref) 3000 | Out-Null
         }
         catch {}
     }
@@ -840,7 +925,7 @@ function Invoke-DeckMacro($entry, [string]$macroName, [int]$slideNum, [bool]$off
     $macroRef = "$presName!$($macroName.Trim())"
     $ok = $false
     try {
-        Invoke-PptRun $app ([string]$macroRef) | Out-Null
+        Invoke-PptRunSafe $app ([string]$macroRef) 6000 | Out-Null
         $entry.macroActive = $true
         $ok = $true
     }
@@ -850,7 +935,7 @@ function Invoke-DeckMacro($entry, [string]$macroName, [int]$slideNum, [bool]$off
 
     if ($ok -and $macroName -match 'Clock') {
         try {
-            Invoke-PptRun $app ([string]"$presName!Module1.TimerCallback") | Out-Null
+            Invoke-PptRunSafe $app ([string]"$presName!Module1.TimerCallback") 4000 | Out-Null
         }
         catch {}
     }

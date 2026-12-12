@@ -12,6 +12,7 @@ import http from 'http';
 import net from 'net';
 import { spawn } from 'child_process';
 import { WebSocket } from 'ws';
+import { STACK_UNDER_OVERLAY_CSHARP } from './stage-window-stack.mjs';
 
 // 1x1 合法最小 JPEG（供 mockMode 單元/整合測試驗證 /api/amrtf/preview/:slot 回傳合法圖片）
 const MOCK_JPEG_BUFFER = Buffer.from(
@@ -220,7 +221,7 @@ function createInitialSlotState(slotName, defaultStyle = null) {
   };
 }
 
-class AmrtfBrowserSlot {
+export class AmrtfBrowserSlot {
   constructor({
     slotName = 'pgm',
     headless = false,
@@ -230,8 +231,12 @@ class AmrtfBrowserSlot {
     defaultStyle = null,
     profileDir = path.join(os.tmpdir(), 'ppt-stage-deck-amrtf-native-profile'),
     onStateChange = null,
-    onRecord = null
+    onRecord = null,
+    getOverlayHwnd = null,
+    onWindowRaised = null
   } = {}) {
+    this.getOverlayHwnd = typeof getOverlayHwnd === 'function' ? getOverlayHwnd : null;
+    this.onWindowRaised = typeof onWindowRaised === 'function' ? onWindowRaised : null;
     this.slotName = slotName;
     this.headless = Boolean(headless);
     this.forceMute = Boolean(forceMute);
@@ -672,18 +677,12 @@ class AmrtfBrowserSlot {
     return this._connectCdp();
   }
 
-  _applyWin32Bounds(mode) {
-    if (this.headless || this.mockMode || process.platform !== 'win32' || !this.chromeProc || !this.chromeProc.pid) {
-      return Promise.resolve();
-    }
+  _buildWin32Script(mode) {
     const { x = 0, y = 0, width = 1920, height = 1080, isPipStage = false } = this.stageBounds || {};
     const targetPid = Number(this.chromeProc.pid);
     const modeFlag = mode === 'topmost' ? 2 : mode ? 1 : 0;
-    const safeX = isPipStage ? Math.round(x) : Math.round(x + Math.min(80, width * 0.05));
-    const safeY = isPipStage ? Math.round(y) : Math.round(y + Math.min(80, height * 0.05));
-    const safeW = isPipStage ? Math.round(width) : Math.round(Math.min(1280, width * 0.8));
-    const safeH = isPipStage ? Math.round(height) : Math.round(Math.min(720, height * 0.8));
     const pipExactFlag = isPipStage ? 1 : 0;
+    const anchorHwnd = Math.trunc(Number(this.getOverlayHwnd?.()) || 0);
     const profPattern = `*${this.profileDir.replace(/'/g, "''")}*`;
     const psScript = `
 Add-Type @"
@@ -707,7 +706,8 @@ public class AmrtfWin32 {
   public const uint SWP_SHOWWINDOW = 0x0040;
   public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
   public static readonly IntPtr HWND_NOTOPMOST = new IntPtr(-2);
-  public static void Apply(HashSet<uint> pids, int show, int x, int y, int w, int h, int pipExact) {
+${STACK_UNDER_OVERLAY_CSHARP}
+  public static void Apply(HashSet<uint> pids, int show, int x, int y, int w, int h, int pipExact, long anchor) {
     try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch {}
     EnumWindows(delegate(IntPtr hwnd, IntPtr l) {
       uint pid = 0;
@@ -719,12 +719,12 @@ public class AmrtfWin32 {
       if (cls.ToString() != "Chrome_WidgetWin_1") return true;
       if (show == 1) {
         ShowWindow(hwnd, 9);
-        SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+        PlaceInStack(hwnd, anchor, x, y, w, h, SWP_SHOWWINDOW | SWP_NOACTIVATE);
       } else if (show == 2) {
         if (pipExact == 1) {
-          SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+          PlaceInStack(hwnd, anchor, x, y, w, h, SWP_SHOWWINDOW | SWP_NOACTIVATE);
         } else {
-          SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+          PlaceInStack(hwnd, anchor, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
         }
       } else {
         SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -742,8 +742,16 @@ try {
     $_.ParentProcessId -eq ${targetPid} -or ($_.CommandLine -and $_.CommandLine -like '${profPattern}')
   } | ForEach-Object { [void]$pids.Add([uint32]$_.ProcessId) }
 } catch {}
-[AmrtfWin32]::Apply($pids, ${modeFlag}, ${safeX}, ${safeY}, ${safeW}, ${safeH}, ${pipExactFlag})
+[AmrtfWin32]::Apply($pids, ${modeFlag}, ${Math.round(x)}, ${Math.round(y)}, ${Math.round(width)}, ${Math.round(height)}, ${pipExactFlag}, ${anchorHwnd})
 `;
+    return psScript;
+  }
+
+  _applyWin32Bounds(mode) {
+    if (this.headless || this.mockMode || process.platform !== 'win32' || !this.chromeProc || !this.chromeProc.pid) {
+      return Promise.resolve();
+    }
+    const psScript = this._buildWin32Script(mode);
     return new Promise((resolve) => {
       try {
         const cp = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
@@ -757,6 +765,10 @@ try {
         resolve();
       }
     });
+  }
+
+  async _notifyRaised() {
+    try { await this.onWindowRaised?.(); } catch { }
   }
 
   async _setWindowVisibility(show) {
@@ -775,6 +787,7 @@ try {
       if (wasVisible && sameMode) {
         if (!isPip) {
           await this._sendCdp('Page.bringToFront').catch(() => { });
+          await this._notifyRaised();
         } else {
           await this._applyWin32Bounds('topmost');
         }
@@ -804,6 +817,7 @@ try {
               bounds: { windowState: 'fullscreen' }
             }, null).catch(() => { });
             await this._sendCdp('Page.bringToFront').catch(() => { });
+            await this._notifyRaised();
             await new Promise((r) => setTimeout(r, 80));
           }
         } catch { }
@@ -1723,12 +1737,13 @@ try {
     let tab = null;
     let isTabWarm = false;
     if (!this.mockMode) {
-      tab = await this._ensureTabForUrl(cue.url, { cueId: cue.id, background: !showWindow });
+      // 播出視窗正在舞台上時，新分頁先在背景備妥，套完樣式才切到前景
+      tab = await this._ensureTabForUrl(cue.url, { cueId: cue.id, background: !showWindow || Boolean(this.isWindowVisible) });
       if (tab) {
         this.activeTargetId = tab.targetId;
         this.activeSessionId = tab.sessionId;
         isTabWarm = Boolean(tab.loaded);
-        if (showWindow || this.headless) {
+        if (this.headless) {
           await this._sendCdp('Target.activateTarget', { targetId: tab.targetId }, null).catch(() => { });
         }
       }
@@ -1778,9 +1793,7 @@ try {
 
     if (this._loadToken !== token) return { ok: false, superseded: true };
 
-    if (showWindow && !this.headless) {
-      await this._setWindowVisibility(true);
-    } else if (!showWindow && !this.headless) {
+    if (!showWindow && !this.headless) {
       await this._setWindowVisibility(false);
     }
     await this._injectRuntimeBridge();
@@ -1813,6 +1826,14 @@ try {
         }
       }
       this.state.isPlaying = false;
+    }
+
+    // 樣式與交接快照都套完，才把分頁切到前景並移上舞台
+    if (showWindow && !this.headless) {
+      if (!this.mockMode && tab) {
+        await this._sendCdp('Target.activateTarget', { targetId: tab.targetId }, null).catch(() => { });
+      }
+      await this._setWindowVisibility(true);
     }
 
     this.state.isLoading = false;
@@ -2295,7 +2316,9 @@ export class AmrtfNativeController {
     stageBounds = null,
     defaultStyle = null,
     profileDir = path.join(os.tmpdir(), 'ppt-stage-deck-amrtf-native-profile'),
-    onStateChange = null
+    onStateChange = null,
+    getOverlayHwnd = null,
+    onWindowRaised = null
   } = {}) {
     this.mockMode = Boolean(mockMode);
     this.stageBounds = stageBounds || { x: 0, y: 0, width: 1920, height: 1080 };
@@ -2319,6 +2342,8 @@ export class AmrtfNativeController {
 
     this.pgm = new AmrtfBrowserSlot({
       slotName: 'pgm',
+      getOverlayHwnd,
+      onWindowRaised,
       headless: false,
       forceMute: false,
       mockMode: this.mockMode,

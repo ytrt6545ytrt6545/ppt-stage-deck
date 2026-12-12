@@ -11,6 +11,7 @@ import net from 'net';
 import { spawn } from 'child_process';
 import { WebSocket } from 'ws';
 import { normalizePlayableUrl } from './web-cue-parser.mjs';
+import { STACK_UNDER_OVERLAY_CSHARP } from './stage-window-stack.mjs';
 
 const MOCK_WEB_JPEG_BUFFER = Buffer.from(
   '/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=',
@@ -65,9 +66,20 @@ export class WebStageController {
     stageBounds = null,
     profileDir = path.join(os.tmpdir(), 'ppt-stage-deck-webstage-profile'),
     helperProfileDir = path.join(os.tmpdir(), 'ppt-stage-deck-helper-profile'),
-    onStateChange = null
+    onStateChange = null,
+    getOverlayHwnd = null,
+    onWindowRaised = null
   } = {}) {
     this.mockMode = Boolean(mockMode);
+    this.getOverlayHwnd = typeof getOverlayHwnd === 'function' ? getOverlayHwnd : null;
+    this.onWindowRaised = typeof onWindowRaised === 'function' ? onWindowRaised : null;
+    // PGM 視窗目前承載的內容：_pageCueId = 播過、可原地續播的卡片；_warm = 預熱好、尚未上台的卡片
+    this._pageCueId = null;
+    this._warm = null;
+    this._warmingCueId = null;
+    this._warmToken = 0;
+    this._warmScriptId = null;
+    this._pgmQueue = Promise.resolve();
     this.stageBounds = stageBounds || { x: 0, y: 0, width: 1920, height: 1080 };
     this.profileDir = profileDir;
     this.helperProfileDir = helperProfileDir;
@@ -303,13 +315,14 @@ export class WebStageController {
     this._clearCrashRestoreState();
 
     this.cdpPort = await getFreePort();
-    const { x = 0, y = 0, width = 1920, height = 1080 } = this.stageBounds || {};
+    const { width = 1920, height = 1080 } = this.stageBounds || {};
 
     this.chromeProc = spawn(browser, [
       `--user-data-dir=${this.profileDir}`,
       `--remote-debugging-port=${this.cdpPort}`,
       '--app=about:blank',
-      `--window-position=${x},${y}`,
+      // 一律開在螢幕外，內容與樣式備妥後才由 _setWindowVisibility 移上舞台
+      '--window-position=-32000,-32000',
       `--window-size=${width},${height}`,
       '--autoplay-policy=no-user-gesture-required',
       '--disable-backgrounding-occluded-windows',
@@ -329,6 +342,7 @@ export class WebStageController {
       this.state.visible = false;
       this.state.isPlaying = false;
       this.state.activeCueId = null;
+      this._resetPageTracking();
       this._emitState();
     });
 
@@ -340,18 +354,12 @@ export class WebStageController {
     return connected;
   }
 
-  _applyWin32Bounds(mode) {
-    if (this.mockMode || process.platform !== 'win32' || !this.chromeProc || !this.chromeProc.pid) {
-      return Promise.resolve();
-    }
+  _buildWin32Script(mode) {
     const { x = 0, y = 0, width = 1920, height = 1080, isPipStage = false } = this.stageBounds || {};
     const targetPid = Number(this.chromeProc.pid);
     const modeFlag = mode === 'topmost' ? 2 : mode ? 1 : 0;
-    const safeX = isPipStage ? Math.round(x) : Math.round(x + Math.min(80, width * 0.05));
-    const safeY = isPipStage ? Math.round(y) : Math.round(y + Math.min(80, height * 0.05));
-    const safeW = isPipStage ? Math.round(width) : Math.round(Math.min(1280, width * 0.8));
-    const safeH = isPipStage ? Math.round(height) : Math.round(Math.min(720, height * 0.8));
     const pipExactFlag = isPipStage ? 1 : 0;
+    const anchorHwnd = Math.trunc(Number(this.getOverlayHwnd?.()) || 0);
     const psScript = `
 Add-Type @"
 using System;
@@ -375,7 +383,8 @@ public class WebStageWin32 {
   public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
   public static readonly IntPtr HWND_NOTOPMOST = new IntPtr(-2);
   public static readonly IntPtr HWND_BOTTOM = new IntPtr(1);
-  public static void Apply(HashSet<uint> pids, int show, int x, int y, int w, int h, int pipExact) {
+${STACK_UNDER_OVERLAY_CSHARP}
+  public static void Apply(HashSet<uint> pids, int show, int x, int y, int w, int h, int pipExact, long anchor) {
     try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch {}
     EnumWindows(delegate(IntPtr hwnd, IntPtr l) {
       uint pid = 0;
@@ -387,12 +396,12 @@ public class WebStageWin32 {
       if (cls.ToString() != "Chrome_WidgetWin_1") return true;
       if (show == 1) {
         ShowWindow(hwnd, 9);
-        SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+        PlaceInStack(hwnd, anchor, x, y, w, h, SWP_SHOWWINDOW | SWP_NOACTIVATE);
       } else if (show == 2) {
         if (pipExact == 1) {
-          SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+          PlaceInStack(hwnd, anchor, x, y, w, h, SWP_SHOWWINDOW | SWP_NOACTIVATE);
         } else {
-          SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+          PlaceInStack(hwnd, anchor, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
         }
       } else {
         SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -411,8 +420,16 @@ try {
     $_.ParentProcessId -eq ${targetPid} -or ($_.CommandLine -and $_.CommandLine -like $profPattern)
   } | ForEach-Object { [void]$pids.Add([uint32]$_.ProcessId) }
 } catch {}
-[WebStageWin32]::Apply($pids, ${modeFlag}, ${safeX}, ${safeY}, ${safeW}, ${safeH}, ${pipExactFlag})
+[WebStageWin32]::Apply($pids, ${modeFlag}, ${Math.round(x)}, ${Math.round(y)}, ${Math.round(width)}, ${Math.round(height)}, ${pipExactFlag}, ${anchorHwnd})
 `;
+    return psScript;
+  }
+
+  _applyWin32Bounds(mode) {
+    if (this.mockMode || process.platform !== 'win32' || !this.chromeProc || !this.chromeProc.pid) {
+      return Promise.resolve();
+    }
+    const psScript = this._buildWin32Script(mode);
     return new Promise((resolve) => {
       try {
         const cp = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
@@ -470,6 +487,7 @@ try {
               bounds: { windowState: 'fullscreen' }
             }).catch(() => {});
             await this._sendCdp('Page.bringToFront').catch(() => {});
+            await this._notifyRaised();
             await new Promise((r) => setTimeout(r, 80));
           }
         } catch {}
@@ -510,15 +528,124 @@ try {
     }
   }
 
-  async loadAndShow(cue, { autoplay = false, zoom = 1.0, textSize = 'large' } = {}) {
+  async _notifyRaised() {
+    try { await this.onWindowRaised?.(); } catch {}
+  }
+
+  _resetPageTracking() {
+    this._pageCueId = null;
+    this._warm = null;
+    this._warmScriptId = null;
+  }
+
+  // PGM 視窗的載入動作排隊執行，避免預熱與播出同時導頁或重複開瀏覽器
+  _runPgmExclusive(task) {
+    const next = this._pgmQueue.then(task);
+    this._pgmQueue = next.catch(() => {});
+    return next;
+  }
+
+  async _waitForPageReady(token = null) {
+    const deadline = Date.now() + 6000;
+    await new Promise((r) => setTimeout(r, 500));
+    while (Date.now() < deadline) {
+      if (token !== null && token !== this._warmToken) return false;
+      const ready = await this._evalMediaScript(`(() => {
+        const root = globalThis['doc' + 'ument'];
+        if (!root || root.readyState !== 'complete' || !root.body) return false;
+        return (root.body.innerText || '').trim().length > 0 || Boolean(root['query' + 'Selector']('video, audio, iframe, img, canvas'));
+      })()`);
+      if (ready) {
+        await new Promise((r) => setTimeout(r, 300));
+        return true;
+      }
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    return true;
+  }
+
+  // 預熱期間攔下外部網站的自動播放，避免看不見的視窗出聲
+  async _installWarmGuard() {
+    await this._releaseWarmGuard();
+    const res = await this._sendCdp('Page.addScriptToEvaluateOnNewDocument', {
+      source: `(() => {
+        globalThis.__sdWarming = true;
+        const root = globalThis['doc' + 'ument'];
+        if (!root) return;
+        root['add' + 'EventListener']('play', (e) => {
+          if (globalThis.__sdWarming) { try { e.target.pause(); } catch {} }
+        }, true);
+      })()`
+    }).catch(() => null);
+    this._warmScriptId = res?.identifier || null;
+  }
+
+  async _releaseWarmGuard() {
+    if (this.mockMode) return;
+    if (this._warmScriptId) {
+      await this._sendCdp('Page.removeScriptToEvaluateOnNewDocument', { identifier: this._warmScriptId }).catch(() => {});
+      this._warmScriptId = null;
+    }
+    await this._evalMediaScript('globalThis.__sdWarming = false');
+  }
+
+  /**
+   * 卡片放進預覽時，先在螢幕外把播出視窗開好、網頁載好。
+   * PGM 正在播出網頁時不動它。
+   */
+  async prewarm(cue, { zoom = 1.0, textSize = 'large' } = {}) {
     if (!cue || !cue.id) return { ok: false, error: 'Missing cue' };
+    const url = normalizePlayableUrl(cue.originalUrl || cue.playableUrl || cue.url, { autoplay: false });
+    if (!url) return { ok: false, error: 'Invalid cue URL' };
+    const token = ++this._warmToken;
+
+    return this._runPgmExclusive(async () => {
+      if (token !== this._warmToken) return { ok: false, superseded: true };
+      if (this.state.visible) return { ok: true, skipped: true };
+      if (this._pageCueId === cue.id || (this._warm?.cueId === cue.id && this._warm.url === url)) {
+        return { ok: true, alreadyWarm: true };
+      }
+      const ready = await this._ensureBrowserRunning();
+      if (!ready) return { ok: false, error: this.state.lastError || 'WebStage not ready' };
+
+      this._record('prewarm', { cueId: cue.id, url });
+      this._warm = null;
+      this._pageCueId = null;
+      this._warmingCueId = cue.id;
+      try {
+        if (!this.mockMode) {
+          await this._installWarmGuard();
+          await this._sendCdp('Page.navigate', { url }).catch(() => {});
+          if (!(await this._waitForPageReady(token))) return { ok: false, superseded: true };
+          await this.setZoom(zoom);
+          await this.applyTextSize(textSize, { url });
+          await this.pause();
+        }
+        this._warm = { cueId: cue.id, url };
+        return { ok: true, prewarmed: true };
+      } finally {
+        this._warmingCueId = null;
+      }
+    });
+  }
+
+  async loadAndShow(cue, options = {}) {
+    if (!cue || !cue.id) return { ok: false, error: 'Missing cue' };
+    // 正在預熱別張卡片就中止它；預熱的正是這張則等它完成
+    if (this._warmingCueId !== cue.id) this._warmToken += 1;
+    return this._runPgmExclusive(() => this._loadAndShow(cue, options));
+  }
+
+  async _loadAndShow(cue, { autoplay = false, zoom = 1.0, textSize = 'large' } = {}) {
     const ready = await this._ensureBrowserRunning();
     if (!ready) {
       return { ok: false, error: this.state.lastError || 'WebStage not ready' };
     }
 
-    const isResumeSameCue = this.state.activeCueId === cue.id && Boolean(this.state.currentUrl);
+    const isResumeSameCue = this._pageCueId === cue.id && Boolean(this.state.currentUrl);
     const targetUrl = normalizePlayableUrl(cue.originalUrl || cue.playableUrl || cue.url, { autoplay });
+    const baseUrl = normalizePlayableUrl(cue.originalUrl || cue.playableUrl || cue.url, { autoplay: false });
+    const isWarm = !isResumeSameCue && this._warm?.cueId === cue.id && this._warm.url === baseUrl;
     if (!targetUrl) {
       return { ok: false, error: 'Invalid cue URL' };
     }
@@ -526,26 +653,32 @@ try {
     if (isResumeSameCue) {
       this._record('resumeAndShow', { cueId: cue.id, autoplay, zoom, textSize });
     } else {
-      this._record('loadAndShow', { cueId: cue.id, url: targetUrl, autoplay, zoom, textSize });
+      this._record('loadAndShow', { cueId: cue.id, url: targetUrl, autoplay, zoom, textSize, warm: isWarm });
       this.state.activeCueId = cue.id;
       this.state.activeStartSec = Number.isFinite(Number(cue.meta?.startSec)) ? Number(cue.meta.startSec) : 0;
       this.state.currentUrl = targetUrl;
-      if (!this.mockMode) {
+      await this._releaseWarmGuard();
+      if (!isWarm && !this.mockMode) {
         await this._sendCdp('Page.navigate', { url: targetUrl }).catch(() => {});
-        await new Promise((r) => setTimeout(r, 900));
+        await this._waitForPageReady();
       }
+    }
+    this._warm = null;
+    this._pageCueId = cue.id;
+
+    // 縮放、字級、暫停都套完才把視窗移上舞台
+    await this.setZoom(zoom);
+    await this.applyTextSize(textSize || this.state.textSize || 'large');
+    if (!autoplay && !isResumeSameCue) {
+      // 若導播關閉「CUT 自動播放」，載入完畢後主動確保所有自動起播音軌暫停（防止外部網站偷跑）
+      await this.pause();
     }
 
     await this._setWindowVisibility(true);
     this.state.visible = true;
-    await this.setZoom(zoom);
-    await this.applyTextSize(textSize || this.state.textSize || 'large');
 
     if (autoplay) {
       await this.play();
-    } else if (!isResumeSameCue) {
-      // 若導播關閉「CUT 自動播放」，載入完畢後主動確保所有自動起播音軌暫停（防止外部網站偷跑）
-      await this.pause();
     }
 
     await this.captureFrame('pgm');
@@ -1030,7 +1163,7 @@ try {
     return { ok: true, zoom: clamped, state: this.getState() };
   }
 
-  async applyTextSize(action = 'large') {
+  async applyTextSize(action = 'large', { url = '' } = {}) {
     const validPreset = action === 'small' || action === 'medium' || action === 'large';
     const validStep = action === 'smaller' || action === 'larger';
     if (!validPreset && !validStep) {
@@ -1042,7 +1175,7 @@ try {
     }
 
     // YouTube 純淨滿版影片自動略過字級按鈕
-    const curUrl = String(this.state.currentUrl || '').toLowerCase();
+    const curUrl = String(url || this.state.currentUrl || '').toLowerCase();
     if (curUrl.includes('youtube-nocookie.com') || curUrl.includes('youtube.com') || curUrl.includes('youtu.be')) {
       this._emitState();
       return { ok: true, skipped: true, action, state: this.getState() };
@@ -1135,6 +1268,8 @@ try {
 
   async stop() {
     this._record('stop');
+    this._warmToken += 1;
+    this._resetPageTracking();
     try {
       if (this.cdpWs) {
         this.cdpWs.terminate();

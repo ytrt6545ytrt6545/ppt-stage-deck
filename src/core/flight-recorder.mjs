@@ -23,7 +23,7 @@ function formatSnapshotStamp(d = new Date()) {
 
 function safeClone(val, depth = 0) {
   if (val === null || val === undefined) return val;
-  if (depth > 4) return '[MaxDepth]';
+  if (depth > 8) return '[MaxDepth]';
   if (typeof val === 'string') return val.length > 600 ? `${val.slice(0, 600)}…` : val;
   if (typeof val === 'number' || typeof val === 'boolean') return val;
   if (val instanceof Error) {
@@ -34,7 +34,7 @@ function safeClone(val, depth = 0) {
   }
   if (typeof val === 'object') {
     const out = {};
-    const keys = Object.keys(val).slice(0, 40);
+    const keys = Object.keys(val).slice(0, 80);
     for (const k of keys) {
       if (k === 'buffer' || k === 'lastFrameBuffer') {
         out[k] = '[BinaryOmitted]';
@@ -64,8 +64,6 @@ export class FlightRecorder {
     this.events = [];
     this.errorCount = 0;
     this.warnCount = 0;
-    this.activeTrace = null;
-    this._traceAutoStopTimer = null;
 
     this._ensureDirs();
     this.pruneOldLogs();
@@ -133,12 +131,6 @@ export class FlightRecorder {
     this.events.push(entry);
     if (this.events.length > this.maxMemoryEvents) {
       this.events.shift();
-    }
-
-    if (this.activeTrace && this.activeTrace.events.length < 2000) {
-      this.activeTrace.events.push(entry);
-      if (safeLevel === 'error') this.activeTrace.errorCount += 1;
-      else if (safeLevel === 'warn') this.activeTrace.warnCount += 1;
     }
 
     try {
@@ -264,183 +256,6 @@ export class FlightRecorder {
       files,
       eventCount: recent.length,
       errorCount: this.errorCount
-    };
-  }
-
-  getTraceStatus() {
-    if (!this.activeTrace) {
-      return { ok: true, active: false, id: null, startedAt: null, elapsedSec: 0, eventCount: 0 };
-    }
-    return {
-      ok: true,
-      active: true,
-      id: this.activeTrace.id,
-      startedAt: new Date(this.activeTrace.startedAt).toISOString(),
-      elapsedSec: Math.max(0, Math.floor((Date.now() - this.activeTrace.startedAt) / 1000)),
-      eventCount: this.activeTrace.events.length,
-      errorCount: this.activeTrace.errorCount
-    };
-  }
-
-  startTrace({
-    note = '',
-    state = null,
-    screen = null,
-    amrtfStatus = null,
-    webStageStatus = null,
-    wsClientCount = 0,
-    pgmFrame = null,
-    pvwFrame = null,
-    systemHealth = null,
-    maxDurationMs = 10 * 60 * 1000,
-    onAutoStop = null
-  } = {}) {
-    if (this.activeTrace) {
-      return { ...this.getTraceStatus(), alreadyActive: true };
-    }
-    this._ensureDirs();
-    const now = new Date();
-    const baseId = `trace-${formatSnapshotStamp(now)}`;
-    let traceId = baseId;
-    let traceDir = path.join(this.snapshotsDir, traceId);
-    let suffix = 1;
-    while (fs.existsSync(traceDir)) {
-      traceId = `${baseId}-${suffix++}`;
-      traceDir = path.join(this.snapshotsDir, traceId);
-    }
-    fs.mkdirSync(traceDir, { recursive: true });
-
-    const files = [];
-    if (pgmFrame && Buffer.isBuffer(pgmFrame.buffer) && pgmFrame.buffer.length > 0) {
-      fs.writeFileSync(path.join(traceDir, 'before-pgm.jpg'), pgmFrame.buffer);
-      files.push('before-pgm.jpg');
-    }
-    if (pvwFrame && Buffer.isBuffer(pvwFrame.buffer) && pvwFrame.buffer.length > 0) {
-      fs.writeFileSync(path.join(traceDir, 'before-pvw.jpg'), pvwFrame.buffer);
-      files.push('before-pvw.jpg');
-    }
-
-    this.activeTrace = {
-      id: traceId,
-      dir: traceDir,
-      relativeDir: path.join('logs', 'snapshots', traceId),
-      startedAt: now.getTime(),
-      note: String(note || '').slice(0, 500),
-      files,
-      events: [],
-      errorCount: 0,
-      warnCount: 0,
-      beforeSummary: this.getLiveSummary({ state, screen, amrtfStatus, webStageStatus, wsClientCount, systemHealth }),
-      beforeState: safeClone(state)
-    };
-
-    this.record('diagnostics', 'TRACE_STARTED', { id: traceId, note: this.activeTrace.note });
-
-    if (this._traceAutoStopTimer) {
-      clearTimeout(this._traceAutoStopTimer);
-      this._traceAutoStopTimer = null;
-    }
-    const safeMax = Math.max(5000, Number(maxDurationMs) || 10 * 60 * 1000);
-    this._traceAutoStopTimer = setTimeout(() => {
-      this._traceAutoStopTimer = null;
-      if (!this.activeTrace) return;
-      if (typeof onAutoStop === 'function') {
-        try { onAutoStop(); } catch {}
-      } else {
-        this.stopTrace({ autoStopped: true });
-      }
-    }, safeMax);
-    if (typeof this._traceAutoStopTimer.unref === 'function') {
-      this._traceAutoStopTimer.unref();
-    }
-
-    return this.getTraceStatus();
-  }
-
-  stopTrace({
-    note = '',
-    state = null,
-    screen = null,
-    amrtfStatus = null,
-    webStageStatus = null,
-    wsClientCount = 0,
-    pgmFrame = null,
-    pvwFrame = null,
-    systemHealth = null,
-    autoStopped = false
-  } = {}) {
-    if (this._traceAutoStopTimer) {
-      clearTimeout(this._traceAutoStopTimer);
-      this._traceAutoStopTimer = null;
-    }
-    if (!this.activeTrace) {
-      return { ok: false, active: false, error: '目前沒有進行中的區間抓證' };
-    }
-
-    const trace = this.activeTrace;
-    const endedAt = Date.now();
-    this.record('diagnostics', 'TRACE_STOPPED', {
-      id: trace.id,
-      durationMs: endedAt - trace.startedAt,
-      eventCount: trace.events.length,
-      autoStopped: Boolean(autoStopped)
-    });
-
-    this.activeTrace = null;
-
-    const files = [...trace.files];
-    if (pgmFrame && Buffer.isBuffer(pgmFrame.buffer) && pgmFrame.buffer.length > 0) {
-      fs.writeFileSync(path.join(trace.dir, 'after-pgm.jpg'), pgmFrame.buffer);
-      files.push('after-pgm.jpg');
-    }
-    if (pvwFrame && Buffer.isBuffer(pvwFrame.buffer) && pvwFrame.buffer.length > 0) {
-      fs.writeFileSync(path.join(trace.dir, 'after-pvw.jpg'), pvwFrame.buffer);
-      files.push('after-pvw.jpg');
-    }
-
-    const eventsText = trace.events.map((e) => JSON.stringify(e)).join('\n') + (trace.events.length ? '\n' : '');
-    fs.writeFileSync(path.join(trace.dir, 'trace-events.jsonl'), eventsText, 'utf8');
-    files.push('trace-events.jsonl');
-
-    const summary = {
-      id: trace.id,
-      startedAt: new Date(trace.startedAt).toISOString(),
-      endedAt: new Date(endedAt).toISOString(),
-      durationMs: endedAt - trace.startedAt,
-      autoStopped: Boolean(autoStopped),
-      note: String(note || trace.note || '').slice(0, 500),
-      eventCount: trace.events.length,
-      errorCount: trace.errorCount,
-      warnCount: trace.warnCount,
-      files,
-      before: {
-        outputMode: trace.beforeSummary?.outputMode,
-        pgmActiveId: trace.beforeSummary?.pgmActiveId,
-        pvwActiveId: trace.beforeSummary?.pvwActiveId,
-        amrtf: trace.beforeSummary?.amrtf,
-        ...(trace.beforeSummary?.systemHealth ? { systemHealth: trace.beforeSummary.systemHealth } : {}),
-        state: trace.beforeState
-      },
-      after: {
-        summary: this.getLiveSummary({ state, screen, amrtfStatus, webStageStatus, wsClientCount, systemHealth }),
-        ...(systemHealth ? { systemHealth: safeClone(systemHealth) } : {}),
-        state: safeClone(state)
-      }
-    };
-    fs.writeFileSync(path.join(trace.dir, 'trace-summary.json'), JSON.stringify(summary, null, 2), 'utf8');
-    files.push('trace-summary.json');
-
-    return {
-      ok: true,
-      active: false,
-      id: trace.id,
-      dir: trace.dir,
-      relativeDir: trace.relativeDir,
-      files,
-      durationMs: endedAt - trace.startedAt,
-      eventCount: trace.events.length,
-      errorCount: trace.errorCount,
-      autoStopped: Boolean(autoStopped)
     };
   }
 }

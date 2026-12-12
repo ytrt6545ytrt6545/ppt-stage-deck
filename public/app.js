@@ -101,6 +101,13 @@ import {
   computeVisualKeyBoxMetrics,
   computeClampedOverlayTopLeft
 } from '/core/overlay-logic.mjs';
+import {
+  OVERLAY_LAYOUTS,
+  OVERLAY_BACKDROPS,
+  backdropUrl,
+  headingFontId
+} from '/core/overlay-design.mjs';
+import { createOverlayLibrary, ovlFontCss } from '/overlay-picker.js';
 import { getAmrtfSeries } from '/core/amrtf-series-catalog.mjs';
 import {
   validateLessonInput,
@@ -109,10 +116,18 @@ import {
   inputToLessonNumber,
   pickRecentLessons,
   groupLessonsByVolume,
-  searchLessons
+  searchLessons,
+  placeLessonPopup
 } from '/core/amrtf-lesson-logic.mjs';
+import { createSeekGate } from '/core/video-seek-sync.mjs';
+
+const pgmSeekGate = createSeekGate();
 
 let currentState = null;
+// 官網已不存在的大慈恩項目：只標紅「頁面不存在」，不自動刪除
+const amrtfMissingCueIds = new Set();
+let amrtfPageStatusKey = '';
+const AMRTF_MISSING_TAG = '<span class="amrtf-missing-tag">頁面不存在</span>';
 let ws = null;
 let lanUrl = window.location.origin;
 let selectedVideoItem = null;
@@ -694,7 +709,8 @@ function renderScheduleQueue(state) {
       isPvw = false;
     }
 
-    el.className = `pool-item ${isPgm ? 'active-pgm' : isPvw ? 'active-pvw' : ''}`;
+    const isMissing = item.type === 'amrtf' && amrtfMissingCueIds.has(item.id);
+    el.className = `pool-item ${isPgm ? 'active-pgm' : isPvw ? 'active-pvw' : ''} ${isMissing ? 'is-missing' : ''}`;
     el.draggable = true;
     el.dataset.flowKey = item.flowKey;
     el.dataset.index = idx;
@@ -715,7 +731,7 @@ function renderScheduleQueue(state) {
         </div>
       </div>
       <div class="pool-item-row-bottom">
-        <div class="pool-item-meta">${item.meta}</div>
+        <div class="pool-item-meta">${isMissing ? AMRTF_MISSING_TAG : ''}${item.meta}</div>
         <div class="pool-item-actions">
           ${item.type === 'audio' ? `
             <button type="button" class="btn-outline btn-sm btn-pure-play-audio ${isPurePlayingThis ? 'is-playing' : ''}" data-id="${item.id}" title="直接背景放音">
@@ -1145,9 +1161,7 @@ export function renderState(state) {
         pgmVideoPlayer.preload = 'auto';
         pgmVideoPlayer.src = pgmScopedUrl;
         try { pgmVideoPlayer.load(); } catch { }
-        const targetStart = (Number.isFinite(state.activeVideo.startTime) && state.activeVideo.startTime > 0)
-          ? state.activeVideo.startTime
-          : 0;
+        const targetStart = pgmSeekGate.load(state.activeVideo);
         if (targetStart > 0) {
           try { pgmVideoPlayer.currentTime = targetStart; } catch { }
           pgmVideoPlayer.addEventListener('loadedmetadata', () => {
@@ -1168,10 +1182,9 @@ export function renderState(state) {
           pgmVideoPlayer.addEventListener('canplay', ensurePgmPlay, { once: true });
         }
       } else {
-        if (Number.isFinite(state.activeVideo.currentTime)) {
-          if (Math.abs(pgmVideoPlayer.currentTime - state.activeVideo.currentTime) > 1.2) {
-            try { pgmVideoPlayer.currentTime = state.activeVideo.currentTime; } catch { }
-          }
+        const seekTo = pgmSeekGate.next(state.activeVideo, pgmVideoPlayer.currentTime);
+        if (seekTo !== null) {
+          try { pgmVideoPlayer.currentTime = seekTo; } catch { }
         }
         if (state.activeVideo.isPaused) {
           pgmVideoPlayer.pause();
@@ -1842,6 +1855,7 @@ export function renderState(state) {
   renderPptDock(state);
   renderNoticeDock();
   renderAmrtfDock(state);
+  syncAmrtfPageStatus(state);
   renderTextDock(state);
   renderLamrimDock(state);
   renderOverlayMonitorCanvas('pvw', state);
@@ -2451,6 +2465,25 @@ function getCurrentAmrtfSlotState(state) {
   return state?.amrtf?.pgm || state?.amrtf || state?.amrtfDefaultStyle || {};
 }
 
+async function syncAmrtfPageStatus(state) {
+  const key = (state?.amrtfCuePool || []).map((c) => c.id).join('|');
+  if (key === amrtfPageStatusKey) return;
+  amrtfPageStatusKey = key;
+  if (!key) return;
+  try {
+    const data = await (await fetch('/api/amrtf-cues/page-status')).json();
+    if (!data.ok || key !== amrtfPageStatusKey) return;
+    const missing = Object.keys(data.statuses).filter((id) => data.statuses[id] === 'missing');
+    if (missing.length === amrtfMissingCueIds.size && missing.every((id) => amrtfMissingCueIds.has(id))) return;
+    amrtfMissingCueIds.clear();
+    missing.forEach((id) => amrtfMissingCueIds.add(id));
+    renderScheduleQueue(currentState);
+    renderAmrtfDock(currentState);
+  } catch {
+    amrtfPageStatusKey = ''; // 下次狀態更新再試
+  }
+}
+
 function renderAmrtfDock(state) {
   // 自動分頁切換規則：
   // 1) CUT 或直接播出大慈恩上 PGM ➔ 自動切到淡紅 PGM 分頁
@@ -2644,14 +2677,15 @@ function renderAmrtfDock(state) {
     const isPgm = state?.outputMode === 'amrtf' && state?.activeMedia?.id === cue.id;
     const isPvw = !isPgm && state?.pvwMedia?.type === 'amrtf' && state?.pvwMedia?.id === cue.id;
     const isYt = cue.engineType === 'youtube';
+    const isMissing = amrtfMissingCueIds.has(cue.id);
     const card = document.createElement('div');
-    card.className = `lamrim-cue-card ${isPgm ? 'is-pgm' : isPvw ? 'is-pvw' : ''}`;
+    card.className = `lamrim-cue-card ${isPgm ? 'is-pgm' : isPvw ? 'is-pvw' : ''} ${isMissing ? 'is-missing' : ''}`;
     card.innerHTML = `
       <div class="lamrim-cue-info">
         <div class="lamrim-cue-title" title="${(cue.title || '').replace(/"/g, '&quot;')}">
           <span class="badge" style="font-size:10px; margin-right:4px;">${isYt ? '影音' : '音檔'}</span>${cue.title}
         </div>
-        <div class="lamrim-cue-meta">${cue.seriesLabel || '大慈恩'}</div>
+        <div class="lamrim-cue-meta">${isMissing ? AMRTF_MISSING_TAG : ''}${cue.seriesLabel || '大慈恩'}</div>
       </div>
       <div class="lamrim-cue-btns">
         <button type="button" class="btn-outline btn-sm btn-amrtf-card-lib" title="連同外觀與起訖區間存入『🗂️ 常用素材池』">⭐</button>
@@ -3009,6 +3043,164 @@ function emitClientDiagnosticEvent(event, detail = {}, level = 'info') {
     }).catch(() => { });
   } catch { }
 }
+// 📦 黑盒子前端：一個動作一行；不記滑鼠軌跡、不記打字內容
+function initBlackboxRecorder() {
+  const OWN_UI = '#btnCaptureDiagnostics, #btnBlackboxPause, #diagPopover';
+  const INTERACTIVE = 'button, select, input, textarea, a, li, label, [data-id], [data-action], [role="button"]';
+  const isTyping = (el) => Boolean(el?.isContentEditable)
+    || el?.tagName === 'TEXTAREA'
+    || (el?.tagName === 'INPUT' && !['button', 'checkbox', 'radio', 'range', 'file', 'submit'].includes(el.type));
+  const describe = (el) => {
+    const hideText = isTyping(el) || el.tagName === 'SELECT' || el.tagName === 'INPUT'
+      || (!el.matches(INTERACTIVE) && el.childElementCount > 0);
+    return {
+      id: el.id || el.closest('[id]')?.id || '',
+      tag: el.tagName.toLowerCase(),
+      text: hideText ? '' : String(el.textContent || el.title || '').replace(/\s+/g, ' ').trim().slice(0, 40)
+    };
+  };
+  const log = (event, detail, level = 'info') => emitClientDiagnosticEvent(event, detail, level);
+  const watch = (type, handler) => document.addEventListener(type, (ev) => {
+    const el = ev.target;
+    if (!ev.isTrusted || !(el instanceof Element) || el.closest(OWN_UI)) return;
+    handler(el, ev);
+  }, { capture: true, passive: true });
+
+  watch('click', (el) => log('UI_CLICK', describe(el.closest(INTERACTIVE) || el)));
+  watch('change', (el) => {
+    let value = '（已輸入）';
+    if (el.tagName === 'SELECT') value = el.selectedOptions?.[0]?.textContent?.trim() || el.value;
+    else if (el.type === 'checkbox' || el.type === 'radio') value = el.checked;
+    else if (el.type === 'range') value = el.value;
+    else if (el.type === 'file') value = Array.from(el.files || [], (f) => f.name).join(', ');
+    log('UI_CHANGE', { id: el.id || '', value });
+  });
+  watch('keydown', (el, ev) => {
+    if (ev.repeat || ['Control', 'Shift', 'Alt', 'Meta'].includes(ev.key)) return;
+    if (isTyping(el) && ev.key !== 'Enter' && ev.key !== 'Escape') return;
+    const mods = [ev.ctrlKey && 'Ctrl', ev.altKey && 'Alt', ev.shiftKey && 'Shift', ev.metaKey && 'Win'];
+    log('UI_KEY', { key: [...mods.filter(Boolean), ev.key === ' ' ? 'Space' : ev.key].join('+'), id: el.id || '' });
+  });
+  let lastWheelMs = 0;
+  watch('wheel', (el, ev) => {
+    if (Date.now() - lastWheelMs < 1000) return;
+    lastWheelMs = Date.now();
+    log('UI_WHEEL', { ...describe(el.closest(INTERACTIVE) || el), dir: ev.deltaY < 0 ? 'up' : 'down' });
+  });
+  watch('dragstart', (el) => log('UI_DRAG', describe(el.closest(INTERACTIVE) || el)));
+  watch('drop', (el) => log('UI_DROP', describe(el.closest(INTERACTIVE) || el)));
+
+  window.addEventListener('error', (ev) => {
+    log('WINDOW_ERROR', {
+      message: ev?.message || 'Unknown error',
+      source: ev?.filename || '',
+      line: ev?.lineno || 0
+    }, 'error');
+  });
+  window.addEventListener('unhandledrejection', (ev) => {
+    const reason = ev?.reason;
+    log('UNHANDLED_REJECTION', {
+      message: reason instanceof Error ? reason.message : String(reason || 'Unknown rejection')
+    }, 'error');
+  });
+
+  const btnPack = document.getElementById('btnCaptureDiagnostics');
+  const btnPause = document.getElementById('btnBlackboxPause');
+  if (!btnPack || !btnPause) return;
+  const PACK_LABEL = btnPack.textContent;
+  const postJson = async (url, body = {}) => {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    return res.json();
+  };
+
+  const showPaused = (paused) => {
+    btnPause.dataset.paused = paused ? '1' : '';
+    btnPause.classList.toggle('is-paused', paused);
+    btnPause.textContent = paused ? '▶ 已暫停' : '⏸';
+    btnPause.title = paused
+      ? '黑盒子畫面錄製已暫停（文字紀錄仍持續），點一下恢復'
+      : '暫停黑盒子畫面錄製（記憶體不足時使用）';
+  };
+  fetch('/api/diagnostics/blackbox')
+    .then((r) => r.json())
+    .then((st) => showPaused(Boolean(st.paused)))
+    .catch(() => { });
+  btnPause.addEventListener('click', async () => {
+    btnPause.disabled = true;
+    try {
+      const st = await postJson('/api/diagnostics/blackbox', { paused: !btnPause.dataset.paused });
+      showPaused(Boolean(st.paused));
+    } catch { } finally {
+      btnPause.disabled = false;
+    }
+  });
+
+  const openPopover = (packId) => {
+    document.getElementById('diagPopover')?.remove();
+    const box = document.createElement('div');
+    box.id = 'diagPopover';
+    box.className = 'diag-popover';
+    box.innerHTML = `
+      <div class="diag-popover-title"></div>
+      <input type="text" maxlength="1000" placeholder="一句話描述剛剛的問題（可不填）">
+      <div class="diag-popover-actions">
+        <button type="button" class="btn-outline btn-sm" data-diag="open">打開位置</button>
+        <button type="button" class="btn-outline btn-sm" data-diag="save">完成</button>
+      </div>`;
+    box.querySelector('.diag-popover-title').textContent = `✅ 已打包 ${packId}`;
+    const input = box.querySelector('input');
+    const finish = async () => {
+      const note = input.value.trim();
+      if (note) {
+        const res = await postJson('/api/diagnostics/pack/note', { id: packId, note }).catch(() => null);
+        if (!res?.ok) {
+          box.querySelector('.diag-popover-title').textContent = '❌ 描述未存入，請再按一次';
+          return;
+        }
+      }
+      box.remove();
+    };
+    box.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (e.key === 'Enter') finish();
+      if (e.key === 'Escape') box.remove();
+    });
+    box.querySelector('[data-diag="open"]').addEventListener('click', () => {
+      postJson('/api/diagnostics/pack/open', { id: packId }).catch(() => { });
+    });
+    box.querySelector('[data-diag="save"]').addEventListener('click', finish);
+    document.body.appendChild(box);
+  };
+
+  btnPack.addEventListener('click', async () => {
+    btnPack.disabled = true;
+    let left = 5;
+    btnPack.textContent = `打包中 ${left}…`;
+    const timer = setInterval(() => {
+      left -= 1;
+      btnPack.textContent = left > 0 ? `打包中 ${left}…` : '打包中…';
+    }, 1000);
+    let data = null;
+    try {
+      log('LAYOUT_SNAPSHOT', getLayoutMetricsSnapshot());
+      data = await postJson('/api/diagnostics/pack');
+    } catch { }
+    clearInterval(timer);
+    btnPack.disabled = false;
+    if (data?.ok) {
+      btnPack.textContent = PACK_LABEL;
+      openPopover(data.id);
+    } else {
+      btnPack.textContent = '❌ 打包失敗';
+      setTimeout(() => { btnPack.textContent = PACK_LABEL; }, 3000);
+    }
+  });
+}
+
 const STORAGE_KEY_UI_SCALE = 'stage_deck_ui_scale';
 const ALLOWED_UI_SCALES = [0.8, 0.9, 1, 1.1];
 
@@ -4519,123 +4711,8 @@ function bindEvents() {
     if (e.key === 'Enter') runNativeLamrimQuery('audio', 'lamrimQueryStatusAudio', 'btnLamrimQueryAudio');
   });
 
-  // 🩺 黑盒子一鍵抓證按鈕與前端異常自動回報（不佔版面、1 秒存檔至 logs/snapshots/）
-  function reportClientDiagnostic(event, detail = {}, level = 'error') {
-    emitClientDiagnosticEvent(event, detail, level);
-  }
-  window.addEventListener('error', (ev) => {
-    reportClientDiagnostic('WINDOW_ERROR', {
-      message: ev?.message || 'Unknown error',
-      source: ev?.filename || '',
-      line: ev?.lineno || 0
-    }, 'error');
-  });
-  window.addEventListener('unhandledrejection', (ev) => {
-    const reason = ev?.reason;
-    reportClientDiagnostic('UNHANDLED_REJECTION', {
-      message: reason instanceof Error ? reason.message : String(reason || 'Unknown rejection')
-    }, 'error');
-  });
-  const btnDiag = document.getElementById('btnCaptureDiagnostics');
-  if (btnDiag) {
-    let diagTraceActive = false;
-    let diagTraceStartedMs = 0;
-    let diagTraceTimer = null;
-
-    const fmtElapsed = (sec) => {
-      const s = Math.max(0, Math.floor(sec));
-      return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
-    };
-
-    const setDiagBtnRecording = (active, startedAtIso = null) => {
-      diagTraceActive = Boolean(active);
-      if (diagTraceTimer) {
-        clearInterval(diagTraceTimer);
-        diagTraceTimer = null;
-      }
-      if (diagTraceActive) {
-        diagTraceStartedMs = startedAtIso ? new Date(startedAtIso).getTime() : Date.now();
-        btnDiag.style.background = '#dc2626';
-        btnDiag.style.borderColor = '#dc2626';
-        btnDiag.style.color = '#ffffff';
-        btnDiag.style.fontWeight = '800';
-        const tick = () => {
-          const sec = Math.max(0, Math.floor((Date.now() - diagTraceStartedMs) / 1000));
-          btnDiag.textContent = `⏹ 結束抓 ${fmtElapsed(sec)}`;
-        };
-        tick();
-        diagTraceTimer = setInterval(tick, 1000);
-      } else {
-        btnDiag.style.background = '';
-        btnDiag.style.borderColor = '';
-        btnDiag.style.color = '';
-        btnDiag.style.fontWeight = '';
-        btnDiag.textContent = '🩺 開始抓';
-      }
-    };
-
-    // 區間錄製期間自動記錄使用者點擊的按鈕（含純前端分頁切換）
-    document.addEventListener('click', (ev) => {
-      if (!diagTraceActive) return;
-      const btn = ev.target?.closest?.('button, select, input');
-      if (!btn || btn.id === 'btnCaptureDiagnostics') return;
-      reportClientDiagnostic('UI_CLICK', {
-        id: btn.id || '',
-        tag: btn.tagName,
-        text: (btn.textContent || '').trim().slice(0, 40)
-      }, 'info');
-    }, true);
-
-    // 啟動時同步伺服器目前是否正在區間抓證中
-    fetch('/api/diagnostics/trace/status')
-      .then((r) => r.json())
-      .then((st) => {
-        if (st && st.active) setDiagBtnRecording(true, st.startedAt);
-      })
-      .catch(() => { });
-
-    btnDiag.addEventListener('click', async () => {
-      btnDiag.disabled = true;
-      try {
-        if (!diagTraceActive) {
-          const res = await fetch('/api/diagnostics/trace/start', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ note: 'user_trace_session' })
-          });
-          const data = await res.json();
-          if (data && data.active) {
-            setDiagBtnRecording(true, data.startedAt);
-            btnDiag.title = `區間抓證錄製中（${data.id}），操作完成後再點一次即可存檔`;
-            reportClientDiagnostic('LAYOUT_SNAPSHOT_START', getLayoutMetricsSnapshot(), 'info');
-          }
-        } else {
-          reportClientDiagnostic('LAYOUT_SNAPSHOT_END', getLayoutMetricsSnapshot(), 'info');
-          const res = await fetch('/api/diagnostics/trace/stop', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ note: 'user_trace_session' })
-          });
-          const data = await res.json();
-          setDiagBtnRecording(false);
-          if (data && data.ok) {
-            btnDiag.textContent = '✅ 已存檔';
-            btnDiag.title = `區間抓證已存檔：${data.relativeDir}（${data.eventCount} 筆操作）`;
-            setTimeout(() => { if (!diagTraceActive) btnDiag.textContent = '🩺 開始抓'; }, 2400);
-          } else {
-            btnDiag.textContent = '❌ 失敗';
-            setTimeout(() => { if (!diagTraceActive) btnDiag.textContent = '🩺 開始抓'; }, 2000);
-          }
-        }
-      } catch {
-        setDiagBtnRecording(false);
-        btnDiag.textContent = '❌ 失敗';
-        setTimeout(() => { if (!diagTraceActive) btnDiag.textContent = '🩺 開始抓'; }, 2000);
-      } finally {
-        btnDiag.disabled = false;
-      }
-    });
-  }
+  // 🩺 黑盒子：操作全程常駐紀錄，出問題按一下打包
+  initBlackboxRecorder();
 
   // 大慈恩 12 系列原生播控與建卡事件綁定（淡紅 PGM / 淡綠 PVW 雙分頁各自獨立）
   document.getElementById('btnAmrtfSlotPgm')?.addEventListener('click', () => setAmrtfDockTarget('pgm'));
@@ -5121,7 +5198,11 @@ function bindEvents() {
     const val = validateLessonInput(series, inputEl?.value || '', amrtfInfoForValidation(info));
     let text;
     let level;
-    if (info && info.supported === false) {
+    if (series.mode === 'slug' && info?.works) {
+      const when = info.fetchedAt ? `${formatAmrtfFetchedAt(info.fetchedAt)} 更新` : '內建記錄';
+      text = `${info.fresh ? '✅' : '⚠️'} 官網目錄列出 ${info.works.length} 部作品（${when}）— 請從下拉選擇，或貼網址`;
+      level = info.fresh ? 'ok' : 'warn';
+    } else if (info && info.supported === false) {
       text = '此系列沒有講次目錄，請直接貼上網址或代號';
       level = 'none';
     } else if (info === null) {
@@ -5160,7 +5241,7 @@ function bindEvents() {
       const quick = await (await fetch(`/api/amrtf/series/${encodeURIComponent(seriesId)}?lessons=1`)).json();
       if (quick.ok) amrtfSeriesInfoCache[seriesId] = quick.info;
     } catch { /* 離線仍可用 */ }
-    if (token === amrtfSeriesLoadToken) refreshAmrtfValidationUi();
+    if (token === amrtfSeriesLoadToken) { renderAmrtfWorkSelect(); refreshAmrtfValidationUi(); }
     // 過期或只有種子資料時，請伺服器重抓官網（最多等 8 秒）
     const cached = amrtfSeriesInfoCache[seriesId];
     if (!cached || !cached.fresh) {
@@ -5168,9 +5249,21 @@ function bindEvents() {
         const fresh = await (await fetch(`/api/amrtf/series/${encodeURIComponent(seriesId)}?lessons=1&refresh=1`)).json();
         if (fresh.ok) amrtfSeriesInfoCache[seriesId] = fresh.info;
       } catch { /* 保留舊資料 */ }
-      if (token === amrtfSeriesLoadToken) refreshAmrtfValidationUi();
+      if (token === amrtfSeriesLoadToken) { renderAmrtfWorkSelect(); refreshAmrtfValidationUi(); }
       renderAmrtfLessonPanel();
     }
+  }
+
+  // 代號型系列（功德花海）：下拉選作品，選取後填入代號；輸入框仍可貼網址
+  function renderAmrtfWorkSelect() {
+    const select = document.getElementById('amrtfWorkSelect');
+    if (!select) return;
+    const series = currentAmrtfSeries();
+    const works = series.mode === 'slug' ? amrtfSeriesInfoCache[series.id]?.works || [] : [];
+    select.style.display = works.length ? '' : 'none';
+    select.replaceChildren(new Option('— 選擇作品 —', ''), ...works.map((w) => new Option(w.title, w.code)));
+    const typed = (document.getElementById('amrtfLessonInput')?.value || '').trim();
+    select.value = works.some((w) => w.code === typed) ? typed : '';
   }
 
   function applyAmrtfSeriesUi() {
@@ -5178,8 +5271,9 @@ function bindEvents() {
     const inputEl = document.getElementById('amrtfLessonInput');
     if (inputEl) {
       inputEl.value = '';
-      inputEl.placeholder = `講次（${series.placeholder} / 貼網址）`;
+      inputEl.placeholder = series.mode === 'slug' ? '或貼大慈恩網址' : `講次（${series.placeholder} / 貼網址）`;
     }
+    renderAmrtfWorkSelect();
     const panel = document.getElementById('amrtfLessonPanel');
     if (panel) panel.style.display = 'none';
     const listBtn = document.getElementById('btnAmrtfLessonList');
@@ -5316,20 +5410,57 @@ function bindEvents() {
 
   document.getElementById('amrtfSeriesSelect')?.addEventListener('change', applyAmrtfSeriesUi);
   document.getElementById('amrtfLessonInput')?.addEventListener('input', refreshAmrtfValidationUi);
+  document.getElementById('amrtfWorkSelect')?.addEventListener('change', (e) => {
+    const inputEl = document.getElementById('amrtfLessonInput');
+    if (inputEl) inputEl.value = e.target.value;
+    refreshAmrtfValidationUi();
+  });
+  // 清單是浮在整個視窗上層的浮窗，不受下方區塊高度裁切
+  function positionAmrtfLessonPanel() {
+    const panel = document.getElementById('amrtfLessonPanel');
+    const row = document.getElementById('btnAmrtfLessonList')?.parentElement;
+    if (!panel || !row || panel.style.display === 'none') return;
+    const pos = placeLessonPopup({ anchor: row.getBoundingClientRect(), viewportW: window.innerWidth, viewportH: window.innerHeight });
+    const px = (v) => (v === null ? 'auto' : `${v}px`);
+    Object.assign(panel.style, { left: px(pos.left), width: px(pos.width), top: px(pos.top), bottom: px(pos.bottom), maxHeight: px(pos.maxHeight) });
+  }
+  function closeAmrtfLessonPanel() {
+    const panel = document.getElementById('amrtfLessonPanel');
+    if (panel) panel.style.display = 'none';
+  }
   document.getElementById('btnAmrtfLessonList')?.addEventListener('click', () => {
     const panel = document.getElementById('amrtfLessonPanel');
     if (!panel) return;
-    const open = panel.style.display === 'none';
-    panel.style.display = open ? 'flex' : 'none';
-    if (open) renderAmrtfLessonPanel();
+    if (panel.style.display !== 'none') { closeAmrtfLessonPanel(); return; }
+    // 上次查的講次／關鍵字不留著
+    ['amrtfGotoInput', 'amrtfSearchInput'].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.value = '';
+    });
+    panel.style.display = 'flex';
+    renderAmrtfLessonPanel();
+    positionAmrtfLessonPanel();
   });
+  window.addEventListener('resize', positionAmrtfLessonPanel);
+  document.addEventListener('pointerdown', (e) => {
+    if (!e.target.closest('#amrtfLessonPanel, #btnAmrtfLessonList')) closeAmrtfLessonPanel();
+  }, true);
+  window.addEventListener('keydown', (e) => {
+    const panel = document.getElementById('amrtfLessonPanel');
+    if (e.key !== 'Escape' || !panel || panel.style.display === 'none') return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    closeAmrtfLessonPanel();
+  }, true);
   document.getElementById('amrtfSearchInput')?.addEventListener('input', renderAmrtfLessonPanel);
   document.getElementById('amrtfGotoInput')?.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') gotoAmrtfLesson();
   });
   applyAmrtfSeriesUi();
 
+  let amrtfSubmitting = false; // 確認官網頁面期間擋掉重複送出
   async function submitAddAmrtfCue() {
+    if (amrtfSubmitting) return;
     const seriesId = document.getElementById('amrtfSeriesSelect')?.value || 'ggl';
     const inputEl = document.getElementById('amrtfLessonInput');
     const hintEl = document.getElementById('amrtfDockStatusHint');
@@ -5343,6 +5474,10 @@ function bindEvents() {
       if (hintEl) hintEl.textContent = `⛔ ${check.message}`;
       return;
     }
+    amrtfSubmitting = true;
+    const addBtn = document.getElementById('btnAmrtfAddCue');
+    if (addBtn) addBtn.disabled = true;
+    if (hintEl) hintEl.textContent = '⏳ 正在確認官網頁面…';
     try {
       const res = await fetch('/api/amrtf-cues', {
         method: 'POST',
@@ -5358,9 +5493,17 @@ function bindEvents() {
       refreshAmrtfValidationUi();
       currentAmrtfDockTarget = 'pvw';
       if (data.state) renderState(data.state);
-      if (hintEl) hintEl.textContent = `✅ 已加入並送入預覽 (PVW)：${data.cue?.title || ''}`;
+      renderAmrtfWorkSelect();
+      if (hintEl) {
+        hintEl.textContent = data.warning
+          ? `⚠️ ${data.warning}：${data.cue?.title || ''}`
+          : `✅ 已加入並送入預覽 (PVW)：${data.cue?.title || ''}`;
+      }
     } catch (err) {
       if (hintEl) hintEl.textContent = `❌ 異常：${err.message}`;
+    } finally {
+      amrtfSubmitting = false;
+      refreshAmrtfValidationUi();
     }
   }
   document.getElementById('btnAmrtfAddCue')?.addEventListener('click', submitAddAmrtfCue);
@@ -6019,7 +6162,10 @@ function connectWs() {
       }
     } catch { }
   });
-  ws.addEventListener('close', () => setTimeout(connectWs, 1500));
+  ws.addEventListener('close', (ev) => {
+    emitClientDiagnosticEvent('WS_DISCONNECTED', { code: ev.code }, 'warn');
+    setTimeout(connectWs, 1500);
+  });
 }
 
 // ============================================================================
@@ -8204,6 +8350,7 @@ let dskActiveDrag = null;
 let dskSelectedItem = null; // { slot, id }
 let dskTransformThrottleAt = 0;
 let dskLivePatchTimer = null;
+let dskLivePatchReset = false; // 防抖期間只要有一次改到時間，就要保留「重新起算」
 let dskLiveTickerId = null;
 const dskKeyedBlobCache = new Map();
 const dskKeyedPending = new Set();
@@ -8364,8 +8511,115 @@ function buildOverlayDraftPayload() {
     countdownConfig: overlayEditorDraft.countdownConfig,
     cardConfig: overlayEditorDraft.cardConfig,
     imageConfig: overlayEditorDraft.imageConfig,
-    pptKeyConfig: overlayEditorDraft.pptKeyConfig
+    pptKeyConfig: overlayEditorDraft.pptKeyConfig,
+    design: overlayEditorDraft.design
   }, { resetTimer: true });
+}
+
+// ---------------- 版型／字型／背景面板 ----------------
+function applyOverlayDesignChange(patch, extra = {}) {
+  overlayEditorDraft.design = { fontId: 'system', layout: 'box', backdrop: '', heading: '', ...overlayEditorDraft.design, ...patch };
+  Object.assign(overlayEditorDraft, extra);
+  syncOverlayEditorInputsFromDraft();
+  scheduleLiveOverlayPatchIfBound({ immediate: true });
+}
+
+async function uploadOverlayBackdrop(file) {
+  const res = await fetch(`/api/library/upload?filename=${encodeURIComponent(file.name)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/octet-stream' },
+    body: file
+  });
+  const data = await res.json().catch(() => null);
+  const uploaded = data?.state && (data.state.libraryPool || []).find((x) => x.id === data.libraryId);
+  if (!data?.ok || !uploaded?.url) throw new Error(data?.error || `HTTP ${res.status}`);
+  renderState(data.state);
+  return uploaded.url.split('?')[0];
+}
+
+let overlayLibrary = null;
+
+function initOverlayDesignPanel() {
+  const panel = document.getElementById('ovlDesignPanel');
+  if (!panel || panel.childElementCount) return;
+  const layouts = Object.entries(OVERLAY_LAYOUTS)
+    .map(([id, l]) => `<button type="button" class="ovl-chip" data-ovl-layout="${id}">${l.label}</button>`).join('');
+  panel.innerHTML = `
+    <div class="ovl-design-row is-timed"><span class="ovl-design-label">版型</span><div class="ovl-design-list" data-ovl-slots="template"></div></div>
+    <div class="ovl-design-row"><span class="ovl-design-label">字型</span><div class="ovl-design-list"><span class="ovl-design-list" data-ovl-slots="font"></span>
+      <button type="button" class="ovl-chip" id="btnOvlWebFonts">🌐 找網路上開源的字型</button><span id="ovlFontDownload"></span></div></div>
+    <div class="ovl-design-row is-timed"><span class="ovl-design-label">版面</span><div class="ovl-design-list">${layouts}</div></div>
+    <div class="ovl-design-row is-sized-only"><span class="ovl-design-label">背景</span><div class="ovl-design-list" data-ovl-slots="backdrop"></div></div>
+    <div class="ovl-design-row is-timed"><span class="ovl-design-label">標語</span>
+      <input type="text" id="ovlDesignHeadingInput" class="ovl-design-heading" maxlength="60" placeholder="例如：法會即將開始（可留空）"></div>`;
+
+  overlayLibrary = createOverlayLibrary({
+    getDraft: () => overlayEditorDraft,
+    apply: applyOverlayDesignChange,
+    getImages: () => (currentState?.libraryPool || [])
+      .filter((x) => /^\/(media-pool\/images|images)\//.test(x.url || ''))
+      .map((x) => ({ url: x.url, name: x.title || x.name || '我的圖片' })),
+    uploadImage: uploadOverlayBackdrop
+  });
+
+  panel.addEventListener('click', (ev) => {
+    const btn = ev.target.closest('button');
+    if (!btn || overlayLibrary.handlePanelClick(btn)) return;
+    const { ovlLayout } = btn.dataset;
+    if (ovlLayout) {
+      // 換版面時清掉不屬於它的內建背景
+      const cur = overlayEditorDraft.design?.backdrop || '';
+      const owner = OVERLAY_BACKDROPS.find((b) => b.id === cur)?.layout;
+      const center = ovlLayout === 'box' ? {} : { xNorm: 0.5, yNorm: 0.5 };
+      applyOverlayDesignChange({ layout: ovlLayout, backdrop: owner && owner !== ovlLayout ? '' : cur }, center);
+    }
+  });
+
+  document.getElementById('ovlDesignHeadingInput')?.addEventListener('input', (e) => {
+    overlayEditorDraft.design = { ...overlayEditorDraft.design, heading: e.target.value };
+    scheduleLiveOverlayPatchIfBound();
+  });
+
+  overlayLibrary.load();
+}
+
+function syncOverlayDesignPanel(kind) {
+  initOverlayDesignPanel();
+  const panel = document.getElementById('ovlDesignPanel');
+  if (!panel) return;
+  const timed = kind === 'clock' || kind === 'countdown';
+  const design = { fontId: 'system', layout: 'box', backdrop: '', heading: '', ...overlayEditorDraft.design };
+  panel.style.display = timed || kind === 'card' ? 'flex' : 'none';
+  panel.querySelectorAll('.is-timed').forEach((row) => { row.style.display = timed ? 'flex' : 'none'; });
+  panel.querySelectorAll('.is-sized-only').forEach((row) => { row.style.display = timed && design.layout !== 'box' ? 'flex' : 'none'; });
+  overlayLibrary?.render();
+  panel.querySelectorAll('[data-ovl-layout]').forEach((b) => b.classList.toggle('active', b.dataset.ovlLayout === design.layout));
+  const head = document.getElementById('ovlDesignHeadingInput');
+  if (head && document.activeElement !== head) head.value = design.heading || '';
+}
+
+// 監看窗內的字型／版型／背景（尺寸以 1920 寬為基準，再乘 --dsk-unit）
+function applyOverlayDesignStyles(el, model) {
+  const design = model.design;
+  if (!design) return;
+  const spec = OVERLAY_LAYOUTS[design.layout] || OVERLAY_LAYOUTS.box;
+  // 「系統預設」也指定正黑，預覽才會和第二螢幕同一套字
+  el.style.setProperty('--sd-font', ovlFontCss(design.fontId));
+  el.style.setProperty('--sd-head-font', ovlFontCss(headingFontId(design.fontId)));
+  if (spec.w) {
+    el.style.setProperty('--sd-w', String(spec.w));
+    el.style.setProperty('--sd-h', String(spec.h));
+    el.style.setProperty('--sd-head', String(spec.heading));
+    el.style.setProperty('--sd-main', String(model.mainSize || spec.main));
+    el.style.setProperty('--sd-sub', String(spec.sub));
+  }
+  const bg = design.backdrop ? `url("${backdropUrl(design.backdrop)}")` : '';
+  if (el.dataset.sdBg !== bg) {
+    el.dataset.sdBg = bg;
+    el.style.backgroundImage = bg;
+  }
+  const arc = el.querySelector('.dsk-ovl-ring .arc');
+  if (arc) arc.style.strokeDashoffset = String((100 * (1 - (model.progress ?? 1))).toFixed(2));
 }
 
 function updateOvlCoordBadge() {
@@ -8489,6 +8743,8 @@ function syncOverlayEditorInputsFromDraft() {
     btn.classList.toggle('active', btn.dataset.ovlTheme === overlayEditorDraft.theme);
   });
 
+  syncOverlayDesignPanel(kind);
+
   const btnUpdateLib = document.getElementById('btnOvlUpdateLib');
   if (btnUpdateLib) {
     btnUpdateLib.style.display = overlayEditorDraft.editingLibraryId ? 'inline-flex' : 'none';
@@ -8516,6 +8772,7 @@ function loadOverlayIntoEditor(ov, { libraryId = null, liveSlot = null, liveId =
     cardConfig: { ...norm.cardConfig },
     imageConfig: { ...norm.imageConfig },
     pptKeyConfig: { ...norm.pptKeyConfig },
+    design: { ...norm.design },
     draftDirty: false
   };
   syncOverlayEditorInputsFromDraft();
@@ -8585,15 +8842,18 @@ function scheduleLiveOverlayPatchIfBound({ resetTimer = false, immediate = false
   if (!existingCh?.item && !hasContent) return;
 
   if (dskLivePatchTimer) clearTimeout(dskLivePatchTimer);
+  dskLivePatchReset = dskLivePatchReset || resetTimer;
   const commit = () => {
     dskLivePatchTimer = null;
+    const shouldReset = dskLivePatchReset;
+    dskLivePatchReset = false;
     const payload = buildOverlayDraftPayload();
     overlayEditorDraft.editingLiveId = payload.id;
     overlayEditorDraft.draftDirty = false;
     dispatchAction('DSK_LOAD_CHANNEL', {
       channel: chId,
       overlay: payload,
-      resetTimer
+      resetTimer: shouldReset
     });
   };
   if (immediate) commit();
@@ -8774,6 +9034,7 @@ function renderOverlayMonitorCanvas(slot, state) {
       imageConfig: rawOv.imageConfig || null,
       pptKeyConfig: rawOv.pptKeyConfig || null,
       align: rawOv.cardConfig?.align || model.align || 'center',
+      design: model.design || null,
       hasSub: Boolean(model.subText)
     });
     return { rawOv, model, itemSig };
@@ -8799,6 +9060,8 @@ function renderOverlayMonitorCanvas(slot, state) {
       `is-${model.kind}`,
       isVisualKey ? 'is-visual-key' : `is-theme-${model.theme}`,
       isFullscreenKey ? 'is-fullscreen-key' : '',
+      !isVisualKey && model.design?.layout !== 'box' ? `is-sized is-layout-${model.design.layout}` : '',
+      model.design?.backdrop ? (model.design.backdrop.startsWith('/') ? 'has-backdrop is-custom-bg' : 'has-backdrop') : '',
       editable ? 'is-editable' : '',
       isSel ? 'is-selected' : ''
     ].filter(Boolean).join(' ');
@@ -8824,6 +9087,7 @@ function renderOverlayMonitorCanvas(slot, state) {
         if (subEl && subEl.textContent !== (model.subText || '')) {
           subEl.textContent = model.subText || '';
         }
+        applyOverlayDesignStyles(existingEl, model);
       }
 
       const prevMeta = existingEl._ovlMeta || {};
@@ -8913,13 +9177,19 @@ function renderOverlayMonitorCanvas(slot, state) {
         }
       }
     } else {
-      el.innerHTML = `
+      const heading = model.design?.heading || '';
+      const ring = model.design?.layout === 'ring'
+        ? '<svg class="dsk-ovl-ring" viewBox="0 0 100 100" aria-hidden="true"><circle class="trk" cx="50" cy="50" r="47"/><circle class="arc" cx="50" cy="50" r="47" pathLength="100"/></svg>'
+        : '';
+      el.innerHTML = `${ring}
+        ${heading ? `<div class="dsk-ovl-head">${escapeHtmlAttr(heading)}</div>` : ''}
         <div class="dsk-ovl-main">${escapeHtmlAttr(model.mainText)}</div>
         ${model.subText ? `<div class="dsk-ovl-sub">${escapeHtmlAttr(model.subText)}</div>` : ''}
         <span class="dsk-resize-handle" title="拖曳縮放大小"></span>
       `;
     }
 
+    if (!isVisualKey) applyOverlayDesignStyles(el, model);
     el._ovlMeta = { rawOv, model, isFullscreenKey, rawUrl, displayUrl };
 
     el.addEventListener('dblclick', (ev) => {

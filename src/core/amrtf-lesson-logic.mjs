@@ -69,6 +69,27 @@ export function parseCatalogHtml(html, series) {
   };
 }
 
+/**
+ * 解析代號型系列（功德花海）的目錄頁：一部作品一個代號，沒有講次序號。
+ * @returns {{code:string, title:string}[]}
+ */
+export function parseSlugCatalogHtml(html, series) {
+  const prefix = String(series?.slugPrefix || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (!prefix) return [];
+  const re = new RegExp('<a\\b[^>]*href="[^"]*?/' + prefix + '([A-Za-z0-9_-]+)/?"[^>]*>([\\s\\S]*?)</a>', 'g');
+  const works = new Map();
+  let m;
+  while ((m = re.exec(String(html || ''))) !== null) {
+    const code = m[1];
+    const attr = m[0].slice(0, m[0].indexOf('>')).match(/\stitle="([^"]*)"/);
+    const title = stripTags(attr ? attr[1] : m[2]);
+    // 「詳細內容」這類按鈕文字不是作品名稱
+    if (!title || title === '詳細內容') continue;
+    if (!works.has(code)) works.set(code, { code, title });
+  }
+  return [...works.values()];
+}
+
 /** 把輸入（12A / 0566 …）換成講次序號；網址與 slug 模式回傳 null */
 export function inputToLessonNumber(series, rawInput) {
   const s = String(rawInput || '').trim();
@@ -163,4 +184,22 @@ export function searchLessons(series, lessons, keyword, limit = 50) {
     }
   }
   return out;
+}
+
+/**
+ * 講次清單浮窗定位（視窗座標，px）。挑錨點列上、下空間較大的一側，高度不超出視窗。
+ */
+export function placeLessonPopup({ anchor, viewportW, viewportH, gap = 4, margin = 8, minWidth = 460, maxHeight = 560 }) {
+  const width = Math.min(Math.max(anchor.width, minWidth), viewportW - margin * 2);
+  const left = Math.max(margin, Math.min(anchor.left, viewportW - margin - width));
+  const above = anchor.top - gap - margin;
+  const below = viewportH - anchor.bottom - gap - margin;
+  const up = above >= below;
+  return {
+    left,
+    width,
+    top: up ? null : anchor.bottom + gap,
+    bottom: up ? viewportH - anchor.top + gap : null,
+    maxHeight: Math.max(0, Math.min(maxHeight, up ? above : below))
+  };
 }

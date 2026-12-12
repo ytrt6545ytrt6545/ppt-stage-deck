@@ -41,7 +41,7 @@ test('Diagnostics Server Integration: /api/diagnostics/live, /client-log & one-c
   const logsDir = path.join(tmpDir, 'logs');
   const amrtfCuesPath = path.join(tmpDir, 'amrtf-cues.json');
   const webCuesPath = path.join(tmpDir, 'web-cues.json');
-  const srv = await createPptStageServer({ port: 0, mockPpt: true, logsDir, amrtfCuesPath, webCuesPath });
+  const srv = await createPptStageServer({ port: 0, mockPpt: true, logsDir, amrtfCuesPath, webCuesPath, blackboxPostRollMs: 0 });
   const baseUrl = `http://127.0.0.1:${srv.port}`;
 
   try {
@@ -79,49 +79,39 @@ test('Diagnostics Server Integration: /api/diagnostics/live, /client-log & one-c
     assert.equal(fs.existsSync(path.join(snap.dir, 'recent-events.jsonl')), true);
     assert.equal(fs.existsSync(path.join(snap.dir, 'pvw-live.jpg')), true);
 
-    // 4. 確認右上角極簡「🩺 開始抓」按鈕存在
+    // 4. 右上角「抓問題」與暫停鈕存在
     const html = fs.readFileSync(path.resolve('public/index.html'), 'utf8');
     assert.match(html, /id="btnCaptureDiagnostics"/);
+    assert.match(html, /id="btnBlackboxPause"/);
 
-    // 5. 區間抓證閉環：開始抓 ➔ 執行滾輪與設定操作 ➔ 結束抓 ➔ 驗證前後對照與乾淨時間軸檔案
-    const startRes = await fetch(`${baseUrl}/api/diagnostics/trace/start`, {
+    // 5. 黑盒子一鍵打包：失敗要求與狀態變化都必須進時間軸
+    const post = (url, body) => fetch(`${baseUrl}${url}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ note: 'repro_sequence' })
+      body: typeof body === 'string' ? body : JSON.stringify(body)
     }).then((r) => r.json());
-    assert.equal(startRes.ok, true);
-    assert.equal(startRes.active, true);
+    await post('/api/amrtf/settings', 'not-json');
 
-    await fetch(`${baseUrl}/api/amrtf/settings`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ target: 'pvw', theme: 'warm' })
-    });
-    await fetch(`${baseUrl}/api/amrtf/scroll`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ target: 'pvw', deltaY: 240 })
-    });
+    const paused = await post('/api/diagnostics/blackbox', { paused: true });
+    assert.equal(paused.paused, true);
+    const resumed = await post('/api/diagnostics/blackbox', { paused: false });
+    assert.equal(resumed.paused, false);
 
-    const stDuring = await fetch(`${baseUrl}/api/diagnostics/trace/status`).then((r) => r.json());
-    assert.equal(stDuring.active, true);
-    assert.ok(stDuring.eventCount >= 3);
+    const pack = await post('/api/diagnostics/pack', {});
+    assert.equal(pack.ok, true);
+    assert.equal(fs.existsSync(pack.zip), true);
+    const report = fs.readFileSync(path.join(pack.dir, '報告.md'), 'utf8');
+    assert.match(report, /REQUEST_FAILED/);
+    assert.match(report, /WINDOW_ERROR/);
+    assert.match(report, /\[state\] CHANGED/);
+    assert.equal(fs.existsSync(path.join(pack.dir, '原始資料', 'state.json')), true);
+    assert.equal(fs.existsSync(path.join(pack.dir, '原始資料', 'events.jsonl')), true);
 
-    const stopRes = await fetch(`${baseUrl}/api/diagnostics/trace/stop`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ note: 'repro_done' })
-    }).then((r) => r.json());
-    assert.equal(stopRes.ok, true);
-    assert.equal(stopRes.active, false);
-    assert.ok(stopRes.files.includes('trace-summary.json'));
-    assert.ok(stopRes.files.includes('trace-events.jsonl'));
-    assert.ok(stopRes.files.includes('before-pvw.jpg'));
-    assert.ok(stopRes.files.includes('after-pvw.jpg'));
-
-    const traceLines = fs.readFileSync(path.join(stopRes.dir, 'trace-events.jsonl'), 'utf8').trim().split('\n');
-    assert.ok(traceLines.some((l) => l.includes('"event":"SETTINGS"')));
-    assert.ok(traceLines.some((l) => l.includes('"event":"SCROLL"')));
+    const noted = await post('/api/diagnostics/pack/note', { id: pack.id, note: '第三頁沒聲音' });
+    assert.equal(noted.ok, true);
+    const latest = fs.readFileSync(path.join(logsDir, '抓問題', '最新', '報告.md'), 'utf8');
+    assert.match(latest, /第三頁沒聲音/);
+    assert.equal((await post('/api/diagnostics/pack/note', { id: '../x', note: 'x' })).ok, false);
   } finally {
     await srv.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

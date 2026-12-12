@@ -8,7 +8,7 @@ import http from 'http';
 import os from 'os';
 import { spawn } from 'child_process';
 import { monitorEventLoopDelay } from 'perf_hooks';
-import { fileURLToPath } from 'url';
+import { fileURLToPath, pathToFileURL } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
 import { DeckStateMachine, DECK_ACTIONS } from './src/core/deck-state-machine.mjs';
 import { MediaPoolManager } from './src/core/media-pool-manager.mjs';
@@ -22,17 +22,23 @@ import { AmrtfNativeController } from './src/core/amrtf-native-controller.mjs';
 import { AmrtfCueStore } from './src/core/amrtf-cue-store.mjs';
 import { buildAmrtfLessonCue, AMRTF_SERIES_CATALOG } from './src/core/amrtf-series-catalog.mjs';
 import { AmrtfLessonRegistry } from './src/core/amrtf-lesson-registry.mjs';
+import { AmrtfPageChecker } from './src/core/amrtf-page-check.mjs';
 import { SystemAudioRecorder } from './src/core/system-audio-recorder.mjs';
 import { WebCueStore } from './src/core/web-cue-store.mjs';
 import { parseWebCueInput } from './src/core/web-cue-parser.mjs';
 import { WebStageController } from './src/core/web-stage-controller.mjs';
 import { LamrimQueryBridge } from './src/core/lamrim-query-bridge.mjs';
 import { FlightRecorder } from './src/core/flight-recorder.mjs';
+import { Blackbox } from './src/core/blackbox.mjs';
+import { diffSummary, summarizeState } from './src/core/blackbox-logic.mjs';
 import { VirtualDisplayManager } from './src/core/virtual-display-manager.mjs';
 import { resolveEffectiveStageScreen } from './src/core/virtual-display-logic.mjs';
 import { resolveMonitorMouseDecision } from './src/core/monitor-mouse-logic.mjs';
 import { OverlayCueStore } from './src/core/overlay-cue-store.mjs';
 import { OverlayStageEngine } from './src/core/overlay-stage-engine.mjs';
+import { createFontInstaller } from './src/core/font-installer.mjs';
+import { createOverlayUserAssets } from './src/core/overlay-user-assets.mjs';
+import { OVERLAY_LAYOUTS, findOverlayFont, headingFontId, backdropUrl, normalizeOverlayDesign } from './src/core/overlay-design.mjs';
 import { ZOrderGuardEngine } from './src/core/zorder-guard-engine.mjs';
 import { buildGuardAlertModel } from './src/core/zorder-guard-logic.mjs';
 import { tickDskChannels } from './src/core/overlay-logic.mjs';
@@ -125,15 +131,21 @@ export async function createPptStageServer({
   recordingsDir = path.join(__dirname, 'assets', 'recordings'),
   textsDir = path.join(__dirname, 'assets', 'texts'),
   libraryDir = path.join(__dirname, 'assets', 'media-pool'),
+  overlayFontDir = path.join(__dirname, 'public', 'fonts'),
+  overlayUserDir = path.join(__dirname, 'assets', 'overlay-user'),
   keyVisualDir = path.join(__dirname, 'assets', 'key-visual'),
   webCuesPath = path.join(__dirname, 'assets', 'web-cues', 'cues.json'),
   amrtfCuesPath = path.join(__dirname, 'assets', 'amrtf-cues', 'cues.json'),
   overlayCuesPath = path.join(__dirname, 'assets', 'overlay-cues', 'cues.json'),
-  logsDir = path.join(__dirname, 'logs'),
+  logsDir: requestedLogsDir = '',
+  blackboxCapture = !mockPpt && port !== 0,
+  blackboxPostRollMs = 5000,
   // 各系列官網最新講次記錄：預設與 cues.json 同目錄；僅在使用預設正式路徑時才於啟動背景抓官網（測試用暫存路徑不連網）
   amrtfLessonStorePath = path.join(path.dirname(amrtfCuesPath), 'series-latest.json'),
   amrtfLessonAutoRefresh = (amrtfCuesPath === path.join(__dirname, 'assets', 'amrtf-cues', 'cues.json')),
   amrtfLessonFetch = globalThis.fetch,
+  // 送出前確認官網頁面存在；與背景抓目錄同條件啟用（測試用暫存路徑不連網）
+  amrtfPageCheck = amrtfLessonAutoRefresh,
   amrtfWsUrl = '',
   amrtfAutoConnect = false,
   amrtfDir = '',
@@ -141,7 +153,18 @@ export async function createPptStageServer({
   mockVirtualDisplayDriverInstalled = true,
   mockSingleScreen = false
 } = {}) {
-  const flightRecorder = new FlightRecorder({ logsDir, retentionDays: 7 });
+  // 測試啟動 (mock / 隨機埠) 未指定目錄時改寫暫存區，避免污染正式 logs/
+  const logsDir = requestedLogsDir || (mockPpt || port === 0
+    ? fs.mkdtempSync(path.join(os.tmpdir(), 'ppt-stage-logs-'))
+    : path.join(__dirname, 'logs'));
+  const flightRecorder = new FlightRecorder({ logsDir, retentionDays: 7, maxMemoryEvents: 3000 });
+  const blackbox = new Blackbox({
+    recorder: flightRecorder,
+    logsDir,
+    workerScriptPath: path.join(__dirname, 'scripts', 'blackbox-worker.ps1'),
+    captureEnabled: blackboxCapture,
+    postRollMs: blackboxPostRollMs
+  });
   flightRecorder.record('system', 'SERVER_INIT', { port, mockPpt, targetDisplay });
   const loopDelayMonitor = monitorEventLoopDelay({ resolution: 20 });
   loopDelayMonitor.enable();
@@ -177,6 +200,38 @@ export async function createPptStageServer({
     broadcastEvent('STAGE_ZORDER_ALERT', { alert, guard: guardState });
   });
   const updater = new Updater({ projectRoot: __dirname });
+
+  // 📦 黑盒子：把原本只印在主控台、或被吞掉的失敗一併記下
+  for (const [engineName, engine] of [['ppt', pptEngine], ['overlay', overlayEngine]]) {
+    const send = engine.sendCommand.bind(engine);
+    engine.sendCommand = async (cmd, ...rest) => {
+      const res = await send(cmd, ...rest);
+      if (res && res.ok === false) flightRecorder.record('engine', `${engineName}:${cmd}`, { error: res.error }, 'error');
+      return res;
+    };
+  }
+  const consoleTaps = ['error', 'warn'].map((method) => {
+    const original = console[method];
+    const tap = (...args) => {
+      original.apply(console, args);
+      flightRecorder.record('server', `CONSOLE_${method.toUpperCase()}`, {
+        message: args.map((a) => (a instanceof Error ? a.stack || a.message : String(a))).join(' ')
+      }, method);
+    };
+    console[method] = tap;
+    return { method, original, tap };
+  });
+  const onUncaught = (err) => {
+    flightRecorder.record('server', 'UNCAUGHT_EXCEPTION', { error: err }, 'error');
+  };
+  process.on('uncaughtExceptionMonitor', onUncaught);
+  function stopBlackbox() {
+    blackbox.stop();
+    process.off('uncaughtExceptionMonitor', onUncaught);
+    for (const { method, original, tap } of consoleTaps) {
+      if (console[method] === tap) console[method] = original;
+    }
+  }
 
   if (!fs.existsSync(keyVisualDir)) {
     fs.mkdirSync(keyVisualDir, { recursive: true });
@@ -293,6 +348,14 @@ export async function createPptStageServer({
   if (amrtfLessonAutoRefresh) {
     // 背景依序更新過期系列；失敗不影響啟動
     amrtfLessonRegistry.refreshAllStale().catch(() => { });
+  }
+  const amrtfPageChecker = amrtfPageCheck ? new AmrtfPageChecker({ fetchImpl: amrtfLessonFetch }) : null;
+  const reportedMissingPages = new Set();
+  // 404 寫進黑盒子錯誤清單；狀態巡檢同一網址只記一次，實際送預覽／播出則每次都記
+  function recordMissingPage(page, trigger) {
+    if (trigger === 'sweep' && reportedMissingPages.has(page.url)) return;
+    reportedMissingPages.add(page.url);
+    flightRecorder.record('amrtf', 'PAGE_NOT_FOUND', { title: page.title, url: page.url, trigger }, 'error');
   }
   const amrtfCueStore = new AmrtfCueStore({ storePath: amrtfCuesPath });
   const initialAmrtfCuePool = amrtfCueStore.loadCues();
@@ -572,9 +635,52 @@ export async function createPptStageServer({
     return '';
   }
 
+  const overlayArtDir = path.join(__dirname, 'public', 'overlay-art');
+  // 字型不進版控，由操作員按鈕下載；下載完重送第二螢幕換上新字型
+  const fontInstaller = createFontInstaller({ fontDir: overlayFontDir, onInstalled: () => { syncOverlayStage(true); } });
+
+  const userAssets = createOverlayUserAssets({ dir: overlayUserDir });
+  const dirFontUri = (file, family) => `${pathToFileURL(path.dirname(file)).href}/#${family}`;
+
+  // 把字型／版型換算成第二螢幕直接可用的本機路徑與尺寸
+  function resolveOverlayDesignForStage(ov) {
+    const design = normalizeOverlayDesign(ov.design, ov.kind);
+    const fontUri = (fontId) => {
+      if (fontId.startsWith('user:')) {
+        const own = userAssets.getFont(fontId);
+        return own ? dirFontUri(path.join(userAssets.fontsDir, own.file), own.family) : '';
+      }
+      const font = findOverlayFont(fontId);
+      if (fontId.startsWith('local:')) {
+        // 「只為目前使用者安裝」的字型要指到資料夾；清單還沒列好就先用字族名，列好再重送
+        if (!userAssets.localReady()) userAssets.localFonts().then(() => syncOverlayStage(true)).catch(() => {});
+        const dir = userAssets.cachedLocalFont(font.family)?.dir;
+        return dir ? dirFontUri(path.join(dir, 'x'), font.family) : font.family;
+      }
+      if (!font.file) return '';
+      const file = path.join(overlayFontDir, font.file);
+      return fs.existsSync(file) ? dirFontUri(file, font.family) : '';
+    };
+    const url = backdropUrl(design.backdrop);
+    const backdropPath = url.startsWith('/overlay-art/')
+      ? path.join(overlayArtDir, path.basename(url))
+      : resolveLocalOverlayMediaPath(url);
+    return {
+      ...design,
+      spec: OVERLAY_LAYOUTS[design.layout],
+      emWidth: findOverlayFont(design.fontId).emWidth,
+      fontUri: fontUri(design.fontId),
+      headingFontUri: fontUri(headingFontId(design.fontId)),
+      backdropPath
+    };
+  }
+
   function enrichOverlaysWithLocalPaths(overlays) {
     if (!Array.isArray(overlays)) return [];
     return overlays.map((ov) => {
+      if (ov && ['clock', 'countdown', 'card'].includes(ov.kind)) {
+        return { ...ov, stageDesign: resolveOverlayDesignForStage(ov) };
+      }
       if (!ov || (ov.kind !== 'image' && ov.kind !== 'ppt-key')) return ov;
       let targetUrl = '';
       if (ov.kind === 'image') {
@@ -662,7 +768,16 @@ export async function createPptStageServer({
     if (typeof overlayPruneTimer.unref === 'function') overlayPruneTimer.unref();
   }
 
+  let lastStateSummary = {};
+  function recordStateChange() {
+    const next = summarizeState(stateMachine.state);
+    const changed = diffSummary(lastStateSummary, next);
+    lastStateSummary = next;
+    if (Object.keys(changed).length) flightRecorder.record('state', 'CHANGED', changed);
+  }
+
   function broadcastState() {
+    recordStateChange();
     syncMacroLiveTicker();
     syncOverlayPruneTimer();
     if (isShuttingDown || wsClients.size === 0) return;
@@ -850,6 +965,8 @@ export async function createPptStageServer({
     mockMode: mockPpt,
     stageBounds: screenInfo,
     defaultStyle: initialAmrtfDefaultStyle,
+    getOverlayHwnd: () => overlayEngine.getStackHwnd(),
+    onWindowRaised: () => overlayEngine.ensureTopmost(),
     onStateChange: (amrtfState) => {
       stateMachine.dispatch(DECK_ACTIONS.SYNC_AMRTF_STATE, amrtfState);
       broadcastState();
@@ -952,6 +1069,8 @@ export async function createPptStageServer({
   const webStageController = new WebStageController({
     mockMode: mockPpt,
     stageBounds: screenInfo,
+    getOverlayHwnd: () => overlayEngine.getStackHwnd(),
+    onWindowRaised: () => overlayEngine.ensureTopmost(),
     onStateChange: (webStageState) => {
       stateMachine.dispatch(DECK_ACTIONS.SYNC_WEB_STAGE_STATE, webStageState);
       broadcastState();
@@ -964,8 +1083,20 @@ export async function createPptStageServer({
 
   let actionQueue = Promise.resolve();
   function handleAction(action, payload = {}) {
-    const next = actionQueue.then(() => executeAction(action, payload));
+    const next = actionQueue.then(() => executeAction(action, payload).catch((err) => {
+      flightRecorder.record('action', String(action), { error: err }, 'error');
+      throw err;
+    }));
     actionQueue = next.catch(() => { });
+    // 已失效的項目被送預覽／播出時記一筆；不擋、不拖慢現場操作
+    if (amrtfPageChecker && (action === DECK_ACTIONS.LOAD_AMRTF_PVW || action === DECK_ACTIONS.PLAY_AMRTF_PGM)) {
+      const cue = amrtfCueStore.getCue(payload?.cueId);
+      if (cue) {
+        amrtfPageChecker.check(cue.url)
+          .then((status) => { if (status === 'missing') recordMissingPage(cue, action); })
+          .catch(() => { });
+      }
+    }
     return next;
   }
 
@@ -1044,17 +1175,18 @@ export async function createPptStageServer({
       libraryStore.saveShotbox(nextState.shotbox);
     }
 
-    // 🔇 聲音互鎖 (Audio Interlock)：當 PGM 從「大慈恩手抄稿 (amrtf)」切離至任何其他模式時，立即暫停媒體並最小化隱藏無邊框視窗！
-    if (prevOutputMode === 'amrtf' && nextState.outputMode !== 'amrtf') {
+    // 🔇 聲音互鎖 (Audio Interlock)：PGM 切離 amrtf / web 時立即暫停媒體；
+    // 舊視窗留在畫面上，等新畫面就緒後才收起 (見下方 hideAndPause)
+    const leavingAmrtf = prevOutputMode === 'amrtf' && nextState.outputMode !== 'amrtf';
+    const leavingWeb = prevOutputMode === 'web' && nextState.outputMode !== 'web';
+    if (leavingAmrtf) {
       if (amrtfBridge && amrtfBridge.getState().connected) {
         amrtfBridge.pauseForInterlock();
       }
-      await amrtfController.hideAndPause();
+      await amrtfController.sendCommand('pause');
     }
-
-    // 🔇 聲音互鎖 (Audio Interlock)：當 PGM 從「廣論網頁舞台 (web)」切離至任何其他模式時，立即透過 CDP 暫停媒體並隱藏無邊框視窗！
-    if (prevOutputMode === 'web' && nextState.outputMode !== 'web') {
-      await webStageController.hideAndPause();
+    if (leavingWeb) {
+      await webStageController.pause();
     }
 
     if (action === DECK_ACTIONS.SET_WEB_ZOOM) {
@@ -1079,7 +1211,9 @@ export async function createPptStageServer({
       syncOverlayStage().catch(() => { });
     }
 
-    if (!mockPpt) {
+    // PowerPoint 端的舞台切換。新畫面是瀏覽器視窗時延後執行，避免它先收掉舊簡報
+    const syncPptStage = async () => {
+      if (mockPpt) return;
       const isLoadPgmDeck =
         action === DECK_ACTIONS.LOAD_PGM ||
         (action === DECK_ACTIONS.PLAY_MEDIA_PGM && (nextState.outputMode === 'ppt' || nextState.outputMode === 'doc') && nextState.pgm.deckId);
@@ -1185,25 +1319,53 @@ export async function createPptStageServer({
           stateMachine.dispatch(DECK_ACTIONS.SYNC_PPT_RUNTIME, { slot: 'pgm', deckId: nextState.pgm.deckId, hwnd: modeRes.pgmHwnd });
         }
       }
-    }
+    };
+    const isBrowserStage = nextState.outputMode === 'amrtf' || nextState.outputMode === 'web';
+    try {
+      if (!isBrowserStage) await syncPptStage();
 
-    // 📖 大慈恩內建無邊框雙引擎驅動：在 pptEngine.setStageMode('amrtf') 清場後置頂顯示第二螢幕
-    if (nextState.outputMode === 'amrtf' && nextState.activeMedia && nextState.activeMedia.type === 'amrtf') {
-      if (
-        prevOutputMode !== 'amrtf' ||
-        action === DECK_ACTIONS.PLAY_AMRTF_PGM ||
-        action === DECK_ACTIONS.PLAY_MEDIA_PGM ||
-        action === DECK_ACTIONS.CUT_SWAP ||
-        action === DECK_ACTIONS.TOGGLE_BLACK ||
-        action === DECK_ACTIONS.TOGGLE_KV_MODE
-      ) {
-        // 無論是按 CUT 或直接從流程隊列點「🔴 播出」，皆優先套用交接快照或該講次卡片上次記憶的外觀與進度！
-        const handoff = resolveAmrtfCueHandoff(
-          nextState.activeMedia.id,
-          action === DECK_ACTIONS.CUT_SWAP ? pvwHandoffSnapshot : null
-        );
-        await amrtfController.loadAndShow(nextState.activeMedia, { handoffSnapshot: handoff });
+      // 📖 大慈恩內建無邊框雙引擎驅動
+      if (nextState.outputMode === 'amrtf' && nextState.activeMedia && nextState.activeMedia.type === 'amrtf') {
+        if (
+          prevOutputMode !== 'amrtf' ||
+          action === DECK_ACTIONS.PLAY_AMRTF_PGM ||
+          action === DECK_ACTIONS.PLAY_MEDIA_PGM ||
+          action === DECK_ACTIONS.CUT_SWAP ||
+          action === DECK_ACTIONS.TOGGLE_BLACK ||
+          action === DECK_ACTIONS.TOGGLE_KV_MODE
+        ) {
+          // 無論是按 CUT 或直接從流程隊列點「🔴 播出」，皆優先套用交接快照或該講次卡片上次記憶的外觀與進度！
+          const handoff = resolveAmrtfCueHandoff(
+            nextState.activeMedia.id,
+            action === DECK_ACTIONS.CUT_SWAP ? pvwHandoffSnapshot : null
+          );
+          await amrtfController.loadAndShow(nextState.activeMedia, { handoffSnapshot: handoff });
+        }
       }
+
+      // 🌐 廣論網頁舞台驅動：載入與套樣式完成後，視窗才排到疊加層正下方顯示
+      if (nextState.outputMode === 'web' && nextState.activeMedia && nextState.activeMedia.type === 'web') {
+        if (
+          prevOutputMode !== 'web' ||
+          action === DECK_ACTIONS.PLAY_WEB_PGM ||
+          action === DECK_ACTIONS.PLAY_MEDIA_PGM ||
+          action === DECK_ACTIONS.CUT_SWAP ||
+          action === DECK_ACTIONS.TOGGLE_BLACK ||
+          action === DECK_ACTIONS.TOGGLE_KV_MODE
+        ) {
+          await webStageController.loadAndShow(nextState.activeMedia, {
+            autoplay: Boolean(nextState.webStage?.autoPlayOnCut),
+            zoom: Number(nextState.webStage?.zoom) || 1.0,
+            textSize: nextState.webStage?.textSize || 'large'
+          });
+        }
+      }
+
+      if (isBrowserStage) await syncPptStage();
+    } finally {
+      // 新畫面就緒（或切換失敗）後才收掉舊的瀏覽器視窗
+      if (leavingAmrtf) await amrtfController.hideAndPause();
+      if (leavingWeb) await webStageController.hideAndPause();
     }
 
     // 📖 大慈恩 PVW 獨立無頭靜音預覽引擎：送入預覽即背景預載並截圖，絕不干擾大螢幕 PGM
@@ -1231,24 +1393,6 @@ export async function createPptStageServer({
       amrtfController.pausePreview().catch(() => { });
     }
 
-    // 🌐 廣論網頁舞台驅動：必須在 pptEngine.setStageMode('web') 清場之後執行，確保無邊框 Chrome 以 Win32 HWND_TOPMOST 置頂於第二螢幕最上層！
-    if (nextState.outputMode === 'web' && nextState.activeMedia && nextState.activeMedia.type === 'web') {
-      if (
-        prevOutputMode !== 'web' ||
-        action === DECK_ACTIONS.PLAY_WEB_PGM ||
-        action === DECK_ACTIONS.PLAY_MEDIA_PGM ||
-        action === DECK_ACTIONS.CUT_SWAP ||
-        action === DECK_ACTIONS.TOGGLE_BLACK ||
-        action === DECK_ACTIONS.TOGGLE_KV_MODE
-      ) {
-        await webStageController.loadAndShow(nextState.activeMedia, {
-          autoplay: Boolean(nextState.webStage?.autoPlayOnCut),
-          zoom: Number(nextState.webStage?.zoom) || 1.0,
-          textSize: nextState.webStage?.textSize || 'large'
-        });
-      }
-    }
-
     // 🌐 廣論網頁舞台 PVW 獨立無頭靜音預覽引擎：送入預覽即背景預載並截圖，供導播於預覽框捲動與點選
     const nextPvwWeb = nextState.pvwMedia && nextState.pvwMedia.type === 'web' ? nextState.pvwMedia : null;
     if (nextPvwWeb) {
@@ -1262,6 +1406,14 @@ export async function createPptStageServer({
           await webStageController.loadPreview(nextPvwWeb, { zoom: Number(nextState.webStage?.zoom) || 1.0 });
         } else {
           webStageController.loadPreview(nextPvwWeb, { zoom: Number(nextState.webStage?.zoom) || 1.0 }).catch(() => { });
+        }
+        // PGM 沒在播網頁時，先在螢幕外把播出視窗開好、網頁載好
+        if (nextState.outputMode !== 'web') {
+          const warming = webStageController.prewarm(nextPvwWeb, {
+            zoom: Number(nextState.webStage?.zoom) || 1.0,
+            textSize: nextState.webStage?.textSize || 'large'
+          }).catch(() => { });
+          if (mockPpt) await warming;
         }
       }
     }
@@ -1305,9 +1457,34 @@ export async function createPptStageServer({
     return finalState;
   }
 
+  async function collectBlackboxContext() {
+    let appVersion = '';
+    try { appVersion = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8')).version; } catch { }
+    return {
+      env: {
+        程式版本: appVersion,
+        Node: process.version,
+        系統版本: os.release(),
+        可用記憶體: `${Math.round(os.freemem() / 1048576)} / ${Math.round(os.totalmem() / 1048576)} MB`,
+        舞台螢幕: currentScreenInfo?.deviceName || ''
+      },
+      state: stateMachine.getState(),
+      screen: currentScreenInfo,
+      amrtfStatus: amrtfController.getStatus(),
+      webStageStatus: webStageController.getStatus(),
+      wsClientCount: wsClients.size,
+      systemHealth: await collectSystemHealth({ includeProcessMemory: true })
+    };
+  }
+
   const server = http.createServer(async (req, res) => {
     const reqUrl = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
     const pathname = decodeURIComponent(reqUrl.pathname);
+    res.on('finish', () => {
+      if (res.statusCode >= 400 && pathname.startsWith('/api/')) {
+        flightRecorder.record('http', 'REQUEST_FAILED', { method: req.method, path: pathname, status: res.statusCode }, 'error');
+      }
+    });
 
     if (pathname === '/api/state' && req.method === 'GET') {
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -1386,69 +1563,28 @@ export async function createPptStageServer({
       return;
     }
 
-    if (pathname === '/api/diagnostics/trace/status' && req.method === 'GET') {
+    // 📦 黑盒子：狀態 / 暫停、一鍵打包、補描述、開啟位置
+    if (pathname === '/api/diagnostics/blackbox' && req.method === 'GET') {
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-      res.end(JSON.stringify(flightRecorder.getTraceStatus()));
+      res.end(JSON.stringify(blackbox.getStatus()));
       return;
     }
 
-    if (pathname === '/api/diagnostics/trace/start' && req.method === 'POST') {
+    if (req.method === 'POST' && ['/api/diagnostics/blackbox', '/api/diagnostics/pack', '/api/diagnostics/pack/note', '/api/diagnostics/pack/open'].includes(pathname)) {
       let body = '';
       req.on('data', (chunk) => { body += chunk; });
       req.on('end', async () => {
         try {
           const parsed = JSON.parse(body || '{}');
-          const beforeHealth = await collectSystemHealth({ includeProcessMemory: false });
-          const collectCtx = () => ({
-            state: stateMachine.getState(),
-            screen: screenInfo,
-            amrtfStatus: amrtfController.getStatus(),
-            webStageStatus: webStageController.getStatus(),
-            wsClientCount: wsClients.size,
-            pgmFrame: amrtfController.getPreviewFrame('pgm'),
-            pvwFrame: amrtfController.getPreviewFrame('pvw')
-          });
-          const result = flightRecorder.startTrace({
-            note: parsed.note || '',
-            ...collectCtx(),
-            systemHealth: beforeHealth,
-            onAutoStop: () => {
-              collectSystemHealth({ includeProcessMemory: false })
-                .then((h) => flightRecorder.stopTrace({ ...collectCtx(), systemHealth: h, autoStopped: true }))
-                .catch(() => flightRecorder.stopTrace({ ...collectCtx(), autoStopped: true }));
-            }
-          });
-          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          let result;
+          if (pathname === '/api/diagnostics/blackbox') result = blackbox.setPaused(parsed.paused);
+          else if (pathname === '/api/diagnostics/pack/note') result = blackbox.addNote(parsed.id, parsed.note);
+          else if (pathname === '/api/diagnostics/pack/open') result = blackbox.openLocation(parsed.id);
+          else result = await blackbox.pack(collectBlackboxContext);
+          res.writeHead(result.ok ? 200 : 400, { 'Content-Type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify(result));
         } catch (err) {
-          res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ ok: false, error: err.message }));
-        }
-      });
-      return;
-    }
-
-    if (pathname === '/api/diagnostics/trace/stop' && req.method === 'POST') {
-      let body = '';
-      req.on('data', (chunk) => { body += chunk; });
-      req.on('end', async () => {
-        try {
-          const parsed = JSON.parse(body || '{}');
-          const systemHealth = await collectSystemHealth({ includeProcessMemory: true });
-          const result = flightRecorder.stopTrace({
-            note: parsed.note || '',
-            state: stateMachine.getState(),
-            screen: screenInfo,
-            amrtfStatus: amrtfController.getStatus(),
-            webStageStatus: webStageController.getStatus(),
-            wsClientCount: wsClients.size,
-            pgmFrame: amrtfController.getPreviewFrame('pgm'),
-            pvwFrame: amrtfController.getPreviewFrame('pvw'),
-            systemHealth
-          });
-          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify(result));
-        } catch (err) {
+          flightRecorder.record('diagnostics', 'PACK_FAILED', { error: err }, 'error');
           res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify({ ok: false, error: err.message }));
         }
@@ -2077,6 +2213,21 @@ export async function createPptStageServer({
       return;
     }
 
+    // 流程裡各大慈恩項目的官網頁面狀態（只回報，不刪除）
+    if (pathname === '/api/amrtf-cues/page-status' && req.method === 'GET') {
+      const statuses = {};
+      if (amrtfPageChecker) {
+        await Promise.all(amrtfCueStore.loadCues().map(async (cue) => {
+          const status = await amrtfPageChecker.check(cue.url);
+          statuses[cue.id] = status;
+          if (status === 'missing') recordMissingPage(cue, 'sweep');
+        }));
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: true, statuses }));
+      return;
+    }
+
     if (pathname === '/api/amrtf-cues' && req.method === 'POST') {
       let body = '';
       req.on('data', (chunk) => { body += chunk; });
@@ -2093,6 +2244,24 @@ export async function createPptStageServer({
             res.end(JSON.stringify({ ok: false, error: built.error || '無法建立大慈恩講次卡片' }));
             return;
           }
+          let warning = '';
+          if (amrtfPageChecker) {
+            const status = await amrtfPageChecker.check(built.cue.url);
+            if (status === 'missing') {
+              recordMissingPage(built.cue, 'add');
+              res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify({
+                ok: false,
+                code: 'PAGE_NOT_FOUND',
+                error: `官網沒有「${built.cue.title}」這個頁面，沒有加入。請確認講次或代號`
+              }));
+              return;
+            }
+            if (status === 'unknown') {
+              warning = '目前無法連上官網確認頁面是否存在，仍已加入';
+              flightRecorder.record('amrtf', 'PAGE_CHECK_SKIPPED', { title: built.cue.title, url: built.cue.url }, 'warn');
+            }
+          }
           // 選項 A：新卡片自動繼承最後一次調整好的外觀（護眼主題／字級等）
           const lastAppearance = amrtfCueStore.getLastAppearance() || amrtfController.exportHandoffSnapshot('pvw');
           const { cue, cues } = amrtfCueStore.addCue(built.cue, { inheritAppearance: lastAppearance });
@@ -2103,7 +2272,7 @@ export async function createPptStageServer({
             broadcastState();
           }
           res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ ok: true, cue, cues, state: stateMachine.getState() }));
+          res.end(JSON.stringify({ ok: true, cue, cues, warning, state: stateMachine.getState() }));
         } catch (err) {
           res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify({ ok: false, error: err.message }));
@@ -4116,9 +4285,19 @@ export async function createPptStageServer({
       res.end(fs.readFileSync(path.join(__dirname, 'public', 'styles.css'), 'utf8'));
       return;
     }
+    if (pathname === '/overlay-picker.js') {
+      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
+      res.end(fs.readFileSync(path.join(__dirname, 'public', 'overlay-picker.js'), 'utf8'));
+      return;
+    }
     if (pathname === '/app.js') {
       res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
       res.end(fs.readFileSync(path.join(__dirname, 'public', 'app.js'), 'utf8'));
+      return;
+    }
+    if (pathname === '/core/video-seek-sync.mjs') {
+      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
+      res.end(fs.readFileSync(path.join(__dirname, 'src', 'core', 'video-seek-sync.mjs'), 'utf8'));
       return;
     }
     if (pathname === '/core/dock-tabs-logic.mjs') {
@@ -4144,6 +4323,70 @@ export async function createPptStageServer({
     if (pathname === '/core/monitor-mouse-logic.mjs') {
       res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
       res.end(fs.readFileSync(path.join(__dirname, 'src', 'core', 'monitor-mouse-logic.mjs'), 'utf8'));
+      return;
+    }
+    if (pathname === '/core/overlay-design.mjs') {
+      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
+      res.end(fs.readFileSync(path.join(__dirname, 'src', 'core', 'overlay-design.mjs'), 'utf8'));
+      return;
+    }
+    // 內建字型與疊加背景
+    if (pathname === '/api/fonts/status' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: true, ...fontInstaller.status() }));
+      return;
+    }
+    if (pathname === '/api/fonts/download' && req.method === 'POST') {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: true, ...fontInstaller.start() }));
+      return;
+    }
+    // 四格收藏、本機字型、網路開源字型、匯入字型
+    const sendJson = (status, body) => {
+      res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(body));
+    };
+    const readBody = (limit) => new Promise((resolve, reject) => {
+      const chunks = [];
+      let size = 0;
+      req.on('data', (chunk) => {
+        size += chunk.length;
+        if (size <= limit) chunks.push(chunk);
+      });
+      req.on('end', () => (size > limit ? reject(new Error('檔案太大')) : resolve(Buffer.concat(chunks))));
+      req.on('error', reject);
+    });
+    const readJsonBody = async () => JSON.parse((await readBody(512 * 1024)).toString('utf8') || '{}');
+    const overlayUserRoute = {
+      'GET /api/overlay/library': async () => ({ favorites: userAssets.loadFavorites(), fonts: userAssets.fonts() }),
+      'POST /api/overlay/favorites': async () => ({ favorites: userAssets.saveFavorites(await readJsonBody()) }),
+      'GET /api/fonts/local': async () => ({ fonts: await userAssets.localFonts() }),
+      'GET /api/fonts/catalog': async () => userAssets.catalog(),
+      'POST /api/fonts/web': async () => ({ font: await userAssets.addWebFont((await readJsonBody()).family), fonts: userAssets.fonts() }),
+      'POST /api/fonts/import': async () => ({ font: userAssets.addFont(await readBody(60 * 1024 * 1024), { source: 'import', category: '匯入' }), fonts: userAssets.fonts() }),
+      'POST /api/fonts/remove': async () => ({ removed: userAssets.removeFont((await readJsonBody()).id), fonts: userAssets.fonts() })
+    }[`${req.method} ${pathname}`];
+    if (overlayUserRoute) {
+      overlayUserRoute()
+        .then((body) => {
+          if (req.method === 'POST') syncOverlayStage(true);
+          sendJson(200, { ok: true, ...body });
+        })
+        .catch((err) => sendJson(400, { ok: false, error: err.message }));
+      return;
+    }
+    if (pathname.startsWith('/fonts/') || pathname.startsWith('/user-fonts/') || pathname.startsWith('/overlay-art/')) {
+      const prefix = ['/fonts/', '/user-fonts/', '/overlay-art/'].find((p) => pathname.startsWith(p));
+      const rootDir = path.resolve({ '/fonts/': overlayFontDir, '/user-fonts/': userAssets.fontsDir, '/overlay-art/': overlayArtDir }[prefix]);
+      const filePath = path.resolve(rootDir, pathname.slice(prefix.length));
+      const mime = { '.otf': 'font/otf', '.ttf': 'font/ttf', '.png': 'image/png' }[path.extname(filePath).toLowerCase()];
+      if (!mime || !filePath.startsWith(rootDir + path.sep) || !fs.existsSync(filePath)) {
+        res.writeHead(404);
+        res.end('Not Found');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': mime, 'Cache-Control': 'max-age=86400' });
+      fs.createReadStream(filePath).pipe(res);
       return;
     }
     if (pathname === '/core/overlay-logic.mjs') {
@@ -4485,6 +4728,7 @@ export async function createPptStageServer({
     try { await webStageController.stop(); } catch { }
     try { await overlayEngine.shutdown(); } catch { } try { await zorderGuard.shutdown(); } catch { }
     try { await lamrimQueryBridge.stop(); } catch { }
+    stopBlackbox();
     if (restoreVirtualDisplay) {
       try { await virtualDisplayManager.shutdownRestoreIfNeeded(); } catch { }
     }
@@ -4505,6 +4749,7 @@ export async function createPptStageServer({
   }
 
   const actualPort = await listenWithFallback(server, port, maxPortAttempts);
+  blackbox.start();
   zorderGuard.start().then((res) => {
     if (res?.ok) zorderGuard.updateBounds(currentScreenInfo);
     else if (!res?.skipped) console.warn('[ZOrderGuard] 哨兵未能啟動:', res?.error || 'unknown');
@@ -4595,6 +4840,7 @@ export async function createPptStageServer({
     webStageController,
     lamrimQueryBridge,
     flightRecorder,
+    blackbox,
     virtualDisplayManager,
     screenInfo: currentScreenInfo,
     launchStageWindow: () => launchStageBrowserWindow(currentScreenInfo),
@@ -4614,7 +4860,7 @@ export async function createPptStageServer({
         clearTimeout(shutdownTimer);
         shutdownTimer = null;
       }
-      try { if (flightRecorder.getTraceStatus().active) flightRecorder.stopTrace({ autoStopped: true }); } catch { }
+      stopBlackbox();
       try { await systemRecorder.shutdown(); } catch { }
       try { if (amrtfBridge) amrtfBridge.stop(); } catch { }
       try { await amrtfController.stop(); } catch { }

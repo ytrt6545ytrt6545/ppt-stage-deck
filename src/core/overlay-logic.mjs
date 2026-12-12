@@ -3,6 +3,8 @@
 // 嚴格遵循 Physical UI/Logic Decoupling Law：物理禁止引用任何瀏覽器 DOM API
 // ============================================================================
 
+import { normalizeOverlayDesign, fitMainSize, ringFraction } from './overlay-design.mjs';
+
 export const OVERLAY_KINDS = Object.freeze(['clock', 'countdown', 'card', 'image', 'ppt-key']);
 export const DSK_CHANNEL_IDS = Object.freeze(['dsk1', 'dsk2', 'clk', 'tmr']);
 export const DSK_KEY_MODES = Object.freeze(['alpha', 'luma-black', 'luma-white', 'chroma-green']);
@@ -251,6 +253,8 @@ function makeDefaultTitle(kind, clockConfig, countdownConfig, cardConfig, channe
   return channel === 'dsk2' ? '常駐角標' : '現場字卡';
 }
 
+const DESIGN_KINDS = ['clock', 'countdown', 'card'];
+
 export function normalizeOverlayItem(raw = {}, { nowMs = Date.now(), resetTimer = false } = {}) {
   const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   const safeNow = toSafeInt(nowMs, Date.now());
@@ -290,17 +294,21 @@ export function normalizeOverlayItem(raw = {}, { nowMs = Date.now(), resetTimer 
     ? null
     : toSafeInt(rawCd.zeroReachedAtMs, null);
 
+  let totalMs = Math.max(0, toSafeInt(rawCd.totalMs, 0));
+
   if (kind === 'countdown') {
     if (resetTimer || (!paused && endsAtMs <= 0)) {
       endsAtMs = cdMode === 'targetTime'
         ? computeTargetTimeEndsAtMs(targetTimeHHmm, safeNow)
         : safeNow + durationSec * 1000;
       remainingMsWhenPaused = Math.max(0, endsAtMs - safeNow);
+      totalMs = remainingMsWhenPaused;
       zeroReachedAtMs = null;
     }
   } else {
     endsAtMs = 0;
     remainingMsWhenPaused = 0;
+    totalMs = 0;
     zeroReachedAtMs = null;
   }
 
@@ -311,6 +319,7 @@ export function normalizeOverlayItem(raw = {}, { nowMs = Date.now(), resetTimer 
     endsAtMs,
     paused,
     remainingMsWhenPaused,
+    totalMs,
     zeroText: typeof rawCd.zeroText === 'string' ? rawCd.zeroText.trim().slice(0, 80) : '',
     autoHideOnZero: Boolean(rawCd.autoHideOnZero),
     zeroReachedAtMs
@@ -395,7 +404,8 @@ export function normalizeOverlayItem(raw = {}, { nowMs = Date.now(), resetTimer 
     countdownConfig,
     cardConfig,
     imageConfig,
-    pptKeyConfig
+    pptKeyConfig,
+    design: normalizeOverlayDesign(DESIGN_KINDS.includes(kind) ? src.design : null, kind)
   };
   base.slotKey = channel;
   return base;
@@ -543,7 +553,9 @@ export function buildOverlayRenderModel(item, nowMs = Date.now()) {
       subText,
       align: 'center',
       isZero: false,
-      isPaused: false
+      isPaused: false,
+      mainSize: fitMainSize(mainText, norm.design),
+      progress: 1
     };
   }
 
@@ -558,7 +570,9 @@ export function buildOverlayRenderModel(item, nowMs = Date.now()) {
       align: 'center',
       isZero: snap.isZero,
       isPaused: snap.isPaused,
-      remainingMs: snap.remainingMs
+      remainingMs: snap.remainingMs,
+      mainSize: fitMainSize(snap.displayText, norm.design),
+      progress: ringFraction(snap.remainingMs, norm.countdownConfig.totalMs)
     };
   }
 
@@ -985,6 +999,29 @@ export function deriveOverlaysFromDskChannels(dskChannels, nowMs = Date.now()) {
   return { pgmOverlays, pvwOverlays };
 }
 
+/**
+ * 非「重新起算」的更新（換樣式、改歸零文字、拖位置…）不得動到正在跑的倒數：
+ * 時間設定與執行狀態一律沿用通道上的現值，呼叫端帶來的草稿計時值不算數。
+ */
+function carryOverRunningTimer(prevItem, rawItem) {
+  const prev = prevItem?.countdownConfig;
+  if (prevItem?.kind !== 'countdown' || !prev || !rawItem || rawItem.id !== prevItem.id) return rawItem;
+  if (!(Number(prev.endsAtMs) > 0)) return rawItem;
+  return {
+    ...rawItem,
+    countdownConfig: {
+      ...rawItem.countdownConfig,
+      mode: prev.mode,
+      durationSec: prev.durationSec,
+      targetTimeHHmm: prev.targetTimeHHmm,
+      endsAtMs: prev.endsAtMs,
+      totalMs: prev.totalMs,
+      paused: prev.paused,
+      remainingMsWhenPaused: prev.remainingMsWhenPaused,
+      zeroReachedAtMs: prev.zeroReachedAtMs
+    }
+  };
+}
 export function loadItemIntoDskChannel(
   dskChannels,
   rawItem = {},
@@ -994,18 +1031,11 @@ export function loadItemIntoDskChannel(
   const next = normalizeDskChannels(dskChannels, safeNow);
   const targetCh = DSK_CHANNEL_IDS.includes(channel) ? channel : resolveDskChannel(rawItem);
   const ch = next[targetCh];
-  const preserveRunningTimer =
-    targetCh === 'tmr' &&
-    Boolean(ch.onAir) &&
-    !resetTimer &&
-    ch.item &&
-    rawItem &&
-    rawItem.id === ch.item.id &&
-    Number(rawItem.countdownConfig?.endsAtMs || 0) > 0;
+  const source = resetTimer ? rawItem : carryOverRunningTimer(ch.item, rawItem);
 
   const normalized = normalizeOverlayItem(
-    { ...rawItem, channel: targetCh },
-    { nowMs: safeNow, resetTimer: preserveRunningTimer ? false : Boolean(resetTimer) }
+    { ...source, channel: targetCh },
+    { nowMs: safeNow, resetTimer: Boolean(resetTimer) }
   );
   ch.item = normalized;
   return next;
@@ -1014,8 +1044,9 @@ export function loadItemIntoDskChannel(
 function ensureChannelItem(ch, fallbackItem, nowMs) {
   if (fallbackItem && typeof fallbackItem === 'object') {
     const shouldReset = ch.channel === 'tmr' && !ch.onAir;
+    const source = shouldReset ? fallbackItem : carryOverRunningTimer(ch.item, fallbackItem);
     ch.item = normalizeOverlayItem(
-      { ...fallbackItem, channel: ch.channel },
+      { ...source, channel: ch.channel },
       { nowMs, resetTimer: shouldReset }
     );
     return;

@@ -1,4 +1,52 @@
 # PPT Stage Deck - 開發與踩坑日誌 (DEVLOG)
+## [v1.3.12] - 2026-12-12 (講次清單改為浮窗、清單鈕與輸入框對調、關閉輸入紀錄下拉；`npm test` 157 項 154 通過 / 1 失敗 / 2 略過，失敗為不穩定的 `zorder-guard` 互搶熔斷，單獨重跑通過)
+### 踩坑紀錄（黑盒子 抓問題-20261212-221143）
+1. **根因**：清單面板固定 `max-height: 300px`，外層 `.lamrim-query-box` 是 `overflow: hidden`，畫面放大或下方區塊矮時下半截被裁掉，捲不到最後幾卷；內容少於 300px 時連捲動都不會出現。
+2. **解法**：面板改 `position: fixed`，定位由 `placeLessonPopup`（[amrtf-lesson-logic.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/amrtf-lesson-logic.mjs)）依視窗大小計算；按 Esc 或點外面關閉。講次／搜尋欄加 `autocomplete="off"`，開清單時清空前往與搜尋欄。
+3. **驗證**：無頭 Edge 1316×670，廣海明月與止觀・奢摩他都能看到並點到最後一卷，滾輪、Esc、點外面關閉正常；**實機雙螢幕尚未實測**。
+
+## [v1.3.11] - 2026-12-12 (大慈恩 404 防呆＋功德花海下拉選單；`npm test` 156 項 154 通過 / 0 失敗 / 2 略過，Exit Code 0)
+### 踩坑紀錄（黑盒子 抓問題-20261212-212451）
+1. **根因**：代號型系列（功德花海）沒有任何檢查，打 `500` 就組出不存在的網址；官網 404 也不算錯誤，黑盒子記不到。
+2. **解法**：送出前用 HEAD 確認頁面（[amrtf-page-check.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/amrtf-page-check.mjs)），404 擋下、離線只警告；流程內失效項目標紅不刪除；功德花海改從官網目錄（輪播版型）抓作品清單。
+3. **驗證**：無頭 Edge 配暫存資料連官網，下拉 2 部作品、`500` 被擋、失效卡片標紅、頁面無 JS 例外。
+4. **未解**：`test/zorder-guard.test.mjs` 的互搶熔斷真機測試不穩定（本次 3 次執行 1 次通過），與本次改動無關。
+## [v1.3.10] - 2026-12-12 (拖進度後影片一直跳回、播不完；`npm test` 153 項 151 通過 / 0 失敗 / 2 略過，Exit Code 0；**雙螢幕真機尚未實測**)
+### 踩坑紀錄（黑盒子 抓問題-20261212-204728）
+1. **根因**：`activeVideo.currentTime` 只記最後一次跳轉點、播放中不更新，舞台與控場預覽卻在每次狀態廣播時拿它校正（差 1.2 秒就跳回），影片到不了結尾。
+2. **解法**：跳轉（含暫停／續播帶的位置）蓋上 `seekSeq`，[video-seek-sync.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/video-seek-sync.mjs) 只在編號改變時移動一次。回歸測試 `test/video-seek-sync.test.mjs`。
+3. **驗證**：無頭 Edge 以原影片重現步驟，跳到片尾前 6 秒後每秒送一次無關廣播，舞台與預覽播完並清空 `activeVideo`。
+
+## [v1.3.9] - 2026-12-12 (「抓問題」改為常駐黑盒子一鍵打包；`npm test` 148 項 146 通過 / 0 失敗 / 2 略過，Exit Code 0)
+### 行為
+- 常駐紀錄，出事按一次「🩺 抓問題」，多錄 5 秒後打包到 `logs/抓問題/`（`報告.md`、`畫面總覽.jpg`、`原始資料/` ＋同名 zip，另複製到 `最新/`，保留 20 份）。原「開始抓／結束抓」與 `/api/diagnostics/trace/*` 已移除。
+- 畫面：每 2 秒把所有螢幕拼成一張、留 1 分鐘；紀錄：留 5 分鐘。不記滑鼠軌跡、打字內容、聲音。
+- 「⏸」只停畫面擷取並清掉暫存畫面（文字紀錄照常），重啟後仍記得。
+### 踩坑紀錄
+1. **後端失敗的操作原本不進紀錄**（只記成功）：現在補記 action／引擎指令失敗、`/api` 4xx/5xx、`console.error/warn`、未捕捉例外。
+2. **測試污染正式 `logs/`**：`createPptStageServer` 在 mock 或 port 0 且未指定 `logsDir` 時改寫系統暫存區。
+3. **快照欄位變 `[MaxDepth]`**：紀錄器深度 4→8、鍵數 40→80。
+4. **測試完殘留 `POWERPNT /AUTOMATION`**：完整 `npm test` 後需確認並關閉。
+### 已知限制
+- `zorder-guard` 的「瘋狂互搶置頂」真機測試不穩定（單獨跑 3 次失敗 1 次）；`e2e-live-reality` PPT／影片 CUT 案例改動前曾失敗 1 次、改動後通過。
+- 尚未在 PowerPoint 真實放映中按過抓問題。
+### 檔案
+[blackbox.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/blackbox.mjs)、[blackbox-logic.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/blackbox-logic.mjs)、[zip-writer.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/zip-writer.mjs)、[blackbox-worker.ps1](file:///d:/AI-made/projects/ppt-stage-deck/scripts/blackbox-worker.ps1)
+
+## [v1.3.8] - 2026-12-12 (舞台切換不再露出啟動過程；`npm test` 145 項 143 通過 / 0 失敗 / 2 略過，Exit Code 0；**雙螢幕真機尚未實測**)
+### 踩坑紀錄（原因為讀碼推論，未於真機重現）
+1. **切到網頁時看得到開瀏覽器、載入、縮放**：播出用 Chrome 到播出時才啟動，且直接開在舞台螢幕上；預覽用的是另一個無頭 Chrome，暖不到它。解法：[web-stage-controller.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/web-stage-controller.mjs) 一律開在 `-32000` 螢幕外；素材進預覽時 `prewarm()`（PGM 正在播網頁時不動它），播出時套完縮放／字級才顯示。
+2. **手抄稿先顯示、後套樣式**：[amrtf-native-controller.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/amrtf-native-controller.mjs) 改為樣式、控制列、交接快照都套完才切分頁前景並顯示。
+3. **舊畫面太早收掉**：`server.mjs` 切離時只先暫停聲音；目標是 web／amrtf 時，PowerPoint 端切換延後到新視窗就緒之後，舊瀏覽器視窗最後才收。
+4. **疊加層閃爍**：播出視窗用 `HWND_TOPMOST` 蓋過疊加層，靠 1.5 秒計時器才蓋回。解法：[stage-window-stack.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/stage-window-stack.mjs) 排在疊加層視窗正下方；CDP 全螢幕／`bringToFront` 之後立即 `ensureTopmost()`。
+5. **先縮成 80% 再全螢幕**：改為直接移到完整舞台尺寸再全螢幕。原步驟是為了讓全螢幕落在正確螢幕，**需雙螢幕實測**。
+### 已知限制
+- PGM 正在播網頁 A、直接切網頁 B：仍在同一視窗原地載入。
+- A 收起後把 B 放進預覽，播出視窗改載 B；回到 A 會重新載入、不保留播放位置。
+### 待真機確認
+- 全螢幕落在第二螢幕（含不同縮放比例）；`--app` 視窗是否吃 `-32000`。
+- 預熱開新 Chrome 是否搶走控制台鍵盤焦點。
+
 ## [v1.3.7] - 2026-12-12 (廣論查播新版連結相容＋頁數上限；大慈恩官網最新講次記錄／驗證／講次清單；`npm test` 125 項 123 通過 / 0 失敗 / 2 略過，Exit Code 0)
 ### 踩坑紀錄
 1. **廣論查詢回 400「查無對應講解」**：原站（廣論時時聽-連結產生器 3.0）改輸出 `https://lamrimlink.com/merged-player#gl1/12A,747~12B,0,240`，[lamrim-query-bridge.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/lamrim-query-bridge.mjs) 的連結過濾只認 `lamrim.xyz/player2`、`/edition-player`，抓不到。解法：只「新增」`/merged-player` 的選擇器與判斷並優先採用，舊格式保留；[web-cue-parser.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/web-cue-parser.mjs) 新增 `merged-player` 類型（解析起訖面與秒數）。

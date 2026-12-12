@@ -437,6 +437,12 @@ export class DeckStateMachine {
     };
   }
 
+  // 跳轉編號：播放器只在編號改變時移動一次（以時間起算，伺服器重啟後也不會撞號）
+  _markSeek() {
+    this._lastSeekSeq = Math.max(Date.now(), (this._lastSeekSeq || 0) + 1);
+    this.state.activeVideo.seekSeq = this._lastSeekSeq;
+  }
+
   getState() {
     return JSON.parse(JSON.stringify(this.state));
   }
@@ -1081,6 +1087,7 @@ export class DeckStateMachine {
           this.state.activeVideo.isPaused = isPaused;
           if (Number.isFinite(Number(safePayload.currentTime))) {
             this.state.activeVideo.currentTime = Number(safePayload.currentTime);
+            this._markSeek();
           }
           if (this.state.activeMedia) {
             this.state.activeMedia.isPaused = isPaused;
@@ -1093,6 +1100,7 @@ export class DeckStateMachine {
         if (this.state.activeVideo) {
           const targetTime = Number.isFinite(Number(safePayload.currentTime)) ? Math.max(0, Number(safePayload.currentTime)) : 0;
           this.state.activeVideo.currentTime = targetTime;
+          this._markSeek();
           if (safePayload.isPaused !== undefined) {
             this.state.activeVideo.isPaused = Boolean(safePayload.isPaused);
           }

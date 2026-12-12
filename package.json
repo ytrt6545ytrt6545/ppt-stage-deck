@@ -6,7 +6,8 @@
   "main": "server.mjs",
   "scripts": {
     "start": "node server.mjs",
-    "test": "node --test --test-isolation=none test/*.test.mjs"
+    "test": "node --test --test-isolation=none test/*.test.mjs",
+    "build:portable": "node scripts/build-portable-release.mjs"
   },
   "dependencies": {
     "pdfjs-dist": "^6.5.438",

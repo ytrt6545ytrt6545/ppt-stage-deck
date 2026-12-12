@@ -205,6 +205,7 @@
       findSentenceIndexByTime
     } from '/core/text-deck-logic.mjs';
     import { isDocType } from '/core/doc-deck-logic.mjs';
+    import { createSeekGate } from '/core/video-seek-sync.mjs';
     import { renderDocStageInto, clearDocStage } from '/doc-renderer.js';
 
     const kvImg = document.getElementById('stageKeyVisualImg');
@@ -218,6 +219,7 @@
     const textCanvasEl = document.getElementById('stageTextCanvas');
     const blackCurtain = document.getElementById('blackCurtain');
     let currentVideoUrl = null;
+    const videoSeekGate = createSeekGate();
     let currentAudioUrl = null;
     let currentTextAudioUrl = null;
     let lastAutoSentenceSynced = -1;
@@ -415,9 +417,7 @@
           videoEl.src = `${currentVideoUrl}${sep}slot=stage`;
           try { videoEl.load(); } catch {}
           videoEl.muted = false; // PGM 播出解鎖聲音！
-          const targetTime = (Number.isFinite(state.activeVideo.startTime) && state.activeVideo.startTime > 0)
-            ? state.activeVideo.startTime
-            : 0;
+          const targetTime = videoSeekGate.load(state.activeVideo);
           if (targetTime > 0) {
             try { videoEl.currentTime = targetTime; } catch {}
             videoEl.addEventListener('loadedmetadata', () => {
@@ -443,10 +443,9 @@
           }
         } else {
           // 同一隻影片在 PGM 播放中：精確同步原地暫停、續播與進度跳轉
-          if (Number.isFinite(state.activeVideo.currentTime)) {
-            if (Math.abs(videoEl.currentTime - state.activeVideo.currentTime) > 1.2) {
-              try { videoEl.currentTime = state.activeVideo.currentTime; } catch {}
-            }
+          const seekTo = videoSeekGate.next(state.activeVideo, videoEl.currentTime);
+          if (seekTo !== null) {
+            try { videoEl.currentTime = seekTo; } catch {}
           }
           if (state.activeVideo.isPaused) {
             videoEl.pause();

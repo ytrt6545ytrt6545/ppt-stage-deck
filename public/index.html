@@ -128,7 +128,9 @@
         </div>
 
         <button id="btnCaptureDiagnostics" type="button" class="btn-outline btn-sm"
-          title="點第 1 下開始區間錄製操作與日誌，點第 2 下結束並打包存檔至 logs/snapshots/">🩺 抓問題</button>
+          title="出現問題時按一下：打包最近的畫面與操作紀錄至 logs/抓問題/">🩺 抓問題</button>
+        <button id="btnBlackboxPause" type="button" class="btn-outline btn-sm"
+          title="暫停黑盒子畫面錄製（記憶體不足時使用）">⏸</button>
 
         <span class="header-divider"></span>
 
@@ -236,6 +238,7 @@
                   <span class="badge badge-pvw">PVW 預監</span>
                   <span id="pvwDeckTitle" class="slot-deck-title"></span>
                 </div>
+                <div id="pvwDskHeaderPills" class="dsk-header-pills" style="display:none;"></div>
                 <div style="display:flex; align-items:center; gap:5px; flex-wrap:wrap; justify-content:flex-end;">
                   <div id="pvwDocModeSeg" class="doc-mode-seg" role="group" aria-label="文件顯示模式" style="display:none;">
                     <button id="btnPvwDocFitPage" type="button" class="btn-doc-seg" data-mode="fit-page" aria-pressed="false" title="完整顯示整張頁面">📄 整頁</button>
@@ -253,7 +256,6 @@
               </div>
 
               <div id="pvwStageBox" class="slide-preview-box is-pvw-stage">
-                <div id="pvwDskHeaderPills" class="dsk-header-pills" style="display:none;"></div>
                 <div id="pvwEmptyPlaceholder" class="slot-empty-placeholder" style="display:none;">
                   <span class="empty-watermark-code">PVW</span>
                 </div>
@@ -323,6 +325,7 @@
                   <span class="badge badge-live">PGM 現場</span>
                   <span id="pgmDeckTitle" class="slot-deck-title"></span>
                 </div>
+                <div id="pgmDskHeaderPills" class="dsk-header-pills" style="display:none;"></div>
                 <div style="display:flex; align-items:center; gap:5px; flex-wrap:wrap; justify-content:flex-end;">
                   <div id="pgmDocModeSeg" class="doc-mode-seg" role="group" aria-label="文件顯示模式" style="display:none;">
                     <button id="btnPgmDocFitPage" type="button" class="btn-doc-seg" data-mode="fit-page" aria-pressed="false" title="完整顯示整張頁面">📄 整頁</button>
@@ -342,7 +345,6 @@
               </div>
 
               <div id="pgmStageBox" class="slide-preview-box is-pgm-stage">
-                <div id="pgmDskHeaderPills" class="dsk-header-pills" style="display:none;"></div>
                 <div id="pgmEmptyPlaceholder" class="slot-empty-placeholder" style="display:none;">
                   <span class="empty-watermark-code is-pgm-wm">PGM</span>
                 </div>
@@ -722,15 +724,16 @@
                           <option value="nv-1991">師父｜南山律備覽 1991</option>
                           <option value="nv-2000">師父｜南山律備覽 2000</option>
                         </select>
-                        <input id="amrtfLessonInput" type="text" class="ppt-quick-input lamrim-text-input" placeholder="講次（如 0522 / 12A / 貼網址）" />
                         <button id="btnAmrtfLessonList" type="button" class="btn-outline btn-sm" title="展開講次清單（最新 10 講、分卷瀏覽、搜尋）">📋 清單</button>
+                        <select id="amrtfWorkSelect" class="ppt-quick-input lamrim-text-input" style="display:none;" title="選擇作品"></select>
+                        <input id="amrtfLessonInput" type="text" autocomplete="off" class="ppt-quick-input lamrim-text-input" placeholder="講次（如 0522 / 12A / 貼網址）" />
                         <button id="btnAmrtfAddCue" type="button" class="btn btn-sm lamrim-submit-btn">➕ 送預覽</button>
                       </div>
                       <span id="amrtfSeriesInfoLine" class="lamrim-import-hint amrtf-series-info" data-level="none">講次資訊讀取中…</span>
                       <div id="amrtfLessonPanel" class="amrtf-lesson-panel" style="display:none;">
                         <div class="amrtf-lesson-tools">
-                          <input id="amrtfGotoInput" type="text" class="ppt-quick-input" placeholder="前往講次（如 0566 / 12A）" />
-                          <input id="amrtfSearchInput" type="text" class="ppt-quick-input" placeholder="搜尋標題關鍵字" />
+                          <input id="amrtfGotoInput" type="text" autocomplete="off" class="ppt-quick-input" placeholder="前往講次（如 0566 / 12A）" />
+                          <input id="amrtfSearchInput" type="text" autocomplete="off" class="ppt-quick-input" placeholder="搜尋標題關鍵字" />
                         </div>
                         <div id="amrtfLessonBody" class="amrtf-lesson-body"></div>
                       </div>
@@ -1095,6 +1098,8 @@
                       </label>
                     </div>
                   </div>
+
+                  <div id="ovlDesignPanel" class="ovl-design-panel"></div>
 
                   <div class="overlay-style-options-row">
                     <div id="ovlThemeGroup" class="overlay-theme-group" role="group" aria-label="疊加底板風格">

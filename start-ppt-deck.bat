@@ -15,10 +15,33 @@ for /f "tokens=5" %%a in ('netstat -aon ^| findstr ":8890" ^| findstr "LISTENING
 )
 taskkill /F /IM POWERPNT.EXE >nul 2>&1
 
-:: 2. Launch node server (prefer bundled portable runtime\node.exe or node.exe)
+:: 2. Locate node runtime (prefer bundled portable runtime\node.exe or node.exe)
 set "NODE_BIN=node"
 if exist "%~dp0runtime\node.exe" set "NODE_BIN=%~dp0runtime\node.exe"
 if exist "%~dp0node.exe" set "NODE_BIN=%~dp0node.exe"
+
+if "%NODE_BIN%"=="node" (
+    where node >nul 2>&1
+    if errorlevel 1 (
+        echo.
+        echo [ERROR] Node.js was not found on this PC.
+        echo Please install Node.js LTS from https://nodejs.org/ or use the Portable Release.
+        pause
+        exit /b 1
+    )
+)
+
+:: 3. Auto-install dependencies if node_modules is missing
+if not exist "%~dp0node_modules\" (
+    echo [First Run] Installing dependencies ^(npm install --omit=dev^)...
+    call npm install --omit=dev
+    if errorlevel 1 (
+        echo.
+        echo [ERROR] Failed to install dependencies. Please check your network connection.
+        pause
+        exit /b 1
+    )
+)
 
 echo Launching server.mjs using "%NODE_BIN%"...
 "%NODE_BIN%" server.mjs
