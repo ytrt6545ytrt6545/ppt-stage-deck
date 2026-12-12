@@ -181,11 +181,18 @@ test('Live Reality: 對手瘋狂互搶置頂 → 觸發 FIGHT 熔斷，不無限
     assert.ok(status, '應回報 STATUS');
     assert.ok(status.totalReasserts <= 12, `熔斷後不得無限互搶（totalReasserts=${status.totalReasserts}）`);
     const before = status.totalReasserts;
-    await new Promise((r) => setTimeout(r, 1500));
+    // 超過 3 秒計數視窗仍須維持熔斷，且不得因對手閃爍就誤報「已搶回」
+    events.length = 0;
+    await new Promise((r) => setTimeout(r, 4500));
+    assert.equal(events.filter((e) => e.type === 'RESTORED').length, 0, '互搶未停前不得回報已搶回');
     events.length = 0;
     eng.requestStatus();
     const status2 = await waitFor(() => events.find((e) => e.type === 'STATUS'), 3000);
     assert.equal(status2.totalReasserts, before, '熔斷期間不再重新置頂');
+    // 對手收手後，舞台持續沒被蓋住 → 解除熔斷
+    await command(evilCmd, 'FIGHT_OFF');
+    await command(evilCmd, 'NOTOPMOST');
+    assert.ok(await waitFor(() => events.find((e) => e.type === 'RESTORED'), 8000, 20), '對手收手後須解除熔斷');
   } finally {
     await eng.shutdown();
     for (const p of [stage, evil]) { try { p.kill(); } catch { } }

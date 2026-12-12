@@ -74,7 +74,12 @@ public static class ZGuard
     static int episodeReasserts;
     static int totalReasserts, totalEpisodes;
     static long lastReactionMs = -1;
+    // Fuse: offender we gave up on. Released only after the stage stays clear for FuseQuietMs.
     static string unbeatableKey;
+    static long clearSince;
+    static string failKey;
+    static int failCount;
+    const int FuseQuietMs = 3000;
     static readonly List<long> stamps = new List<long>();
     static WinEventProc cb;
     static readonly double TicksPerMs = Stopwatch.Frequency / 1000.0;
@@ -214,14 +219,21 @@ public static class ZGuard
     static void Check(string reason)
     {
         Verdict v = Evaluate();
-        if (v.Idle) { covered = false; unbeatableKey = null; return; }
+        if (v.Idle) { covered = false; ResetFuse(); return; }
+        long now = Stopwatch.GetTimestamp();
         if (!v.Covered)
         {
-            unbeatableKey = null;
+            if (unbeatableKey != null)
+            {
+                // A fighting window blinks off and on: one clear sample is not the end of the fight.
+                if (clearSince == 0) clearSince = now;
+                if ((now - clearSince) / TicksPerMs < FuseQuietMs) return;
+            }
+            ResetFuse();
             if (covered) Restored();
             return;
         }
-        long now = Stopwatch.GetTimestamp();
+        clearSince = 0;
         string key = v.Offender.Pid + ":" + v.Offender.Cls;
         if (!covered)
         {
@@ -239,12 +251,27 @@ public static class ZGuard
         stamps.Add(now);
         Reassert(v);
         Verdict after = Evaluate();
-        if (after.Idle || !after.Covered) { Restored(); return; }
+        if (after.Idle || !after.Covered)
+        {
+            failCount = 0;
+            if (unbeatableKey == null) Restored();
+            return;
+        }
         if (after.Offender.Pid + ":" + after.Offender.Cls == key)
         {
-            unbeatableKey = key;
-            Emit("UNBEATABLE", OffenderJson(after.Offender) + "," + N("reasserts", episodeReasserts));
+            // One failed attempt can be a timing race; three in a row means we cannot get above it.
+            if (failKey != key) { failKey = key; failCount = 0; }
+            if (++failCount >= 3)
+            {
+                unbeatableKey = key;
+                Emit("UNBEATABLE", OffenderJson(after.Offender) + "," + N("reasserts", episodeReasserts));
+            }
         }
+    }
+
+    static void ResetFuse()
+    {
+        unbeatableKey = null; clearSince = 0; failKey = null; failCount = 0;
     }
 
     static void OnEvent(IntPtr hook, uint ev, IntPtr hwnd, int idObject, int idChild, uint thread, uint time)
@@ -271,7 +298,7 @@ public static class ZGuard
                 }
             }
             else if (cmd == "ARM") { armed = true; dirtyAt = Stopwatch.GetTimestamp(); dirty = true; }
-            else if (cmd == "DISARM") { armed = false; covered = false; unbeatableKey = null; }
+            else if (cmd == "DISARM") { armed = false; covered = false; ResetFuse(); }
             else if (cmd == "STATUS")
             {
                 Emit("STATUS", "\"armed\":" + (armed ? "true" : "false") + ",\"covered\":" + (covered ? "true" : "false") + "," +
