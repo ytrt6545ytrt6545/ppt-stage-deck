@@ -4321,3 +4321,13 @@ kbd { background: #ffffff; border: 1px solid var(--hairline-strong); border-radi
   color: var(--text-muted);
   line-height: 1.4;
 }
+
+/* 第二螢幕 Z-Order 哨兵警示條 */
+.stage-zorder-alert {
+  position: fixed; top: 0; left: 0; right: 0; z-index: 99999;
+  padding: 10px 16px; text-align: center; font-weight: 700; font-size: 16px;
+  color: #fff; display: none; pointer-events: none;
+}
+.stage-zorder-critical { background: #d00000; animation: stageZOrderBlink 0.8s steps(2, start) infinite; }
+.stage-zorder-recovered { background: #1b7f3b; }
+@keyframes stageZOrderBlink { to { background: #7a0000; } }

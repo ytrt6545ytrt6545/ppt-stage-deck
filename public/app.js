@@ -5699,6 +5699,8 @@ function connectWs() {
           currentScreenTopology = msg.data.screen;
         }
         applyVirtualDisplayStatus(msg.data.virtualDisplay);
+      } else if (msg.type === 'STAGE_ZORDER_ALERT' && msg.data?.alert) {
+        renderStageZOrderAlert(msg.data.alert);
       } else if (msg.type === 'STAGE_PIP_UPDATE' && msg.data) {
         if (typeof msg.data.pipVisible === 'boolean') {
           currentStagePipVisible = msg.data.pipVisible;
@@ -7698,6 +7700,28 @@ function renderStagePipToggleButton() {
   pipBtn.classList.toggle('is-active', Boolean(ui.active));
   pipBtn.textContent = ui.label;
   if (ui.tooltip) pipBtn.title = ui.tooltip;
+}
+
+// 第二螢幕 Z-Order 哨兵警示：文字與等級皆由後端 buildGuardAlertModel 決定，這裡只做狀態投影。
+let stageZOrderAlertTimer = null;
+function renderStageZOrderAlert(alert) {
+  let bar = document.getElementById('stageZOrderAlert');
+  if (!bar) {
+    bar = document.createElement('div');
+    bar.id = 'stageZOrderAlert';
+    bar.setAttribute('role', 'alert');
+    document.body.appendChild(bar);
+  }
+  if (stageZOrderAlertTimer) {
+    clearTimeout(stageZOrderAlertTimer);
+    stageZOrderAlertTimer = null;
+  }
+  bar.className = `stage-zorder-alert stage-zorder-${alert.level}`;
+  bar.textContent = alert.text;
+  bar.style.display = 'block';
+  if (!alert.sticky) {
+    stageZOrderAlertTimer = setTimeout(() => { bar.style.display = 'none'; }, 6000);
+  }
 }
 
 function applyVirtualDisplayStatus(status, busyAction = '') {

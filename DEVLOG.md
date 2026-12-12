@@ -1,4 +1,14 @@
 # PPT Stage Deck - 開發與踩坑日誌 (DEVLOG)
+## [v1.3.6] - 2026-12-12 (第二螢幕 Z-Order 哨兵；`npm test` 120 項 118 通過 / 0 失敗 / 2 略過，Exit Code 0)
+### 踩坑紀錄
+1. **第二螢幕被其他軟體蓋住**：
+   - 症狀：測試員反映輸出有時被蓋住，造成播出事故。
+   - 原因：只在操作員按特定動作且有 DSK 疊圖時補一次 `HWND_TOPMOST`；`topologyPollTimer` 只處理螢幕拓樸；PPT 放映視窗只在建立時置頂一次。後出現的其他置頂視窗會排在前面，直到下一次操作才可能恢復。此為讀碼推論，未於真機重現。
+   - 解法：新增 [zorder-guard-worker.ps1](file:///d:/AI-made/projects/ppt-stage-deck/scripts/zorder-guard-worker.ps1)（`SetWinEventHook` 事件驅動＋1 秒備援）、[zorder-guard-logic.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/zorder-guard-logic.mjs)、[zorder-guard-engine.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/zorder-guard-engine.mjs)；`server.mjs` 開機啟動、換螢幕時同步邊界、事件以 `STAGE_ZORDER_ALERT` 廣播，`app.js` 顯示紅／綠警示條。
+   - 熔斷：3 秒內重新置頂 6 次，或搶回後同一視窗又蓋上來，就停手並告警，避免跟對手無限互搶。
+   - 避坑：C# `Main(string)` 會被 `Add-Type` 當進入點簽章而編譯失敗，故命名 `RunGuard`；worker 維持純 ASCII；點擊穿透與近乎全透明視窗不計入「蓋住」。
+   - 驗證：[zorder-guard.test.mjs](file:///d:/AI-made/projects/ppt-stage-deck/test/zorder-guard.test.mjs) 含兩個真實 Win32 視窗測試（`WindowFromPoint` 物證），搶回實測 9～20 ms。
+   - 限制：通知、UAC 等更高層級視窗搶不贏，只告警；重新整理操作艙後當下警示條不會重現；尚未在真實第二螢幕與 PowerPoint 放映上實測。
 
 ## [v1.3.5] - 2026-12-12 (修復影片結束重複觸發與競態；降低 PowerShell worker 被防毒誤判為木馬的特徵；`npm test` 112 項 110 通過 / 0 失敗 / 2 略過，Exit Code 0)
 ### 踩坑紀錄

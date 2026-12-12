@@ -32,6 +32,8 @@ import { resolveEffectiveStageScreen } from './src/core/virtual-display-logic.mj
 import { resolveMonitorMouseDecision } from './src/core/monitor-mouse-logic.mjs';
 import { OverlayCueStore } from './src/core/overlay-cue-store.mjs';
 import { OverlayStageEngine } from './src/core/overlay-stage-engine.mjs';
+import { ZOrderGuardEngine } from './src/core/zorder-guard-engine.mjs';
+import { buildGuardAlertModel } from './src/core/zorder-guard-logic.mjs';
 import { tickDskChannels } from './src/core/overlay-logic.mjs';
 import { findMatchingLibraryItemForFlow } from './src/core/shotbox-pool-logic.mjs';
 import { evaluateSystemHealth, parseTasklistCsvMemoryMap } from './src/core/system-health-logic.mjs';
@@ -157,6 +159,17 @@ export async function createPptStageServer({
     workerScriptPath: path.join(__dirname, 'scripts', 'overlay-stage-worker.ps1'),
     mockMode: mockPpt,
     targetDisplay
+  });
+  // 第二螢幕 Z-Order 哨兵：事件驅動（SetWinEventHook）偵測被其他軟體蓋住並立即搶回，互搶時熔斷告警。
+  const zorderGuard = new ZOrderGuardEngine({
+    workerScriptPath: path.join(__dirname, 'scripts', 'zorder-guard-worker.ps1'),
+    mockMode: mockPpt
+  });
+  zorderGuard.on('event', (evt, guardState) => {
+    const alert = buildGuardAlertModel(evt);
+    if (!alert) return;
+    console.warn(`[ZOrderGuard] ${evt.type}`, evt.by || '', evt.title || '', evt.reactionMs ?? '');
+    broadcastEvent('STAGE_ZORDER_ALERT', { alert, guard: guardState });
   });
   const updater = new Updater({ projectRoot: __dirname });
 
@@ -363,6 +376,7 @@ export async function createPptStageServer({
     try { await amrtfController.updateStageBounds(currentScreenInfo); } catch { }
     try { await webStageController.updateStageBounds(currentScreenInfo); } catch { }
     try { await overlayEngine.updateStageBounds(currentScreenInfo); } catch { }
+    try { zorderGuard.updateBounds(currentScreenInfo); } catch { }
     try { await syncOverlayStage(true); } catch { }
     if (activeStandaloneStageConnections === 0 && (!currentScreenInfo.primary || stagePipVisible)) {
       launchStageBrowserWindow(currentScreenInfo);
@@ -396,6 +410,7 @@ export async function createPptStageServer({
     try { await amrtfController.updateStageBounds(currentScreenInfo); } catch { }
     try { await webStageController.updateStageBounds(currentScreenInfo); } catch { }
     try { await overlayEngine.updateStageBounds(currentScreenInfo); } catch { }
+    try { zorderGuard.updateBounds(currentScreenInfo); } catch { }
     try { await syncOverlayStage(true); } catch { }
     if (currentScreenInfo.primary && stagePipVisible && activeStandaloneStageConnections === 0) {
       launchStageBrowserWindow(currentScreenInfo);
@@ -4431,7 +4446,7 @@ export async function createPptStageServer({
     try { if (amrtfBridge) amrtfBridge.stop(); } catch { }
     try { await amrtfController.stop(); } catch { }
     try { await webStageController.stop(); } catch { }
-    try { await overlayEngine.shutdown(); } catch { }
+    try { await overlayEngine.shutdown(); } catch { } try { await zorderGuard.shutdown(); } catch { }
     try { await lamrimQueryBridge.stop(); } catch { }
     if (restoreVirtualDisplay) {
       try { await virtualDisplayManager.shutdownRestoreIfNeeded(); } catch { }
@@ -4453,6 +4468,10 @@ export async function createPptStageServer({
   }
 
   const actualPort = await listenWithFallback(server, port, maxPortAttempts);
+  zorderGuard.start().then((res) => {
+    if (res?.ok) zorderGuard.updateBounds(currentScreenInfo);
+    else if (!res?.skipped) console.warn('[ZOrderGuard] 哨兵未能啟動:', res?.error || 'unknown');
+  }).catch(() => { });
 
   const wss = new WebSocketServer({ server });
   wss.on('error', (err) => {
@@ -4563,7 +4582,7 @@ export async function createPptStageServer({
       try { if (amrtfBridge) amrtfBridge.stop(); } catch { }
       try { await amrtfController.stop(); } catch { }
       try { await webStageController.stop(); } catch { }
-      try { await overlayEngine.shutdown(); } catch { }
+      try { await overlayEngine.shutdown(); } catch { } try { await zorderGuard.shutdown(); } catch { }
       try { await lamrimQueryBridge.stop(); } catch { }
       for (const client of wsClients) {
         try { client.terminate(); } catch { }
