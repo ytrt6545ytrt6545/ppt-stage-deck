@@ -21,6 +21,7 @@ import { AmrtfBridge } from './src/core/amrtf-bridge.mjs';
 import { AmrtfNativeController } from './src/core/amrtf-native-controller.mjs';
 import { AmrtfCueStore } from './src/core/amrtf-cue-store.mjs';
 import { buildAmrtfLessonCue, AMRTF_SERIES_CATALOG } from './src/core/amrtf-series-catalog.mjs';
+import { AmrtfLessonRegistry } from './src/core/amrtf-lesson-registry.mjs';
 import { SystemAudioRecorder } from './src/core/system-audio-recorder.mjs';
 import { WebCueStore } from './src/core/web-cue-store.mjs';
 import { parseWebCueInput } from './src/core/web-cue-parser.mjs';
@@ -129,6 +130,10 @@ export async function createPptStageServer({
   amrtfCuesPath = path.join(__dirname, 'assets', 'amrtf-cues', 'cues.json'),
   overlayCuesPath = path.join(__dirname, 'assets', 'overlay-cues', 'cues.json'),
   logsDir = path.join(__dirname, 'logs'),
+  // 各系列官網最新講次記錄：預設與 cues.json 同目錄；僅在使用預設正式路徑時才於啟動背景抓官網（測試用暫存路徑不連網）
+  amrtfLessonStorePath = path.join(path.dirname(amrtfCuesPath), 'series-latest.json'),
+  amrtfLessonAutoRefresh = (amrtfCuesPath === path.join(__dirname, 'assets', 'amrtf-cues', 'cues.json')),
+  amrtfLessonFetch = globalThis.fetch,
   amrtfWsUrl = '',
   amrtfAutoConnect = false,
   amrtfDir = '',
@@ -284,6 +289,11 @@ export async function createPptStageServer({
   const initialTextPool = poolManager.scanTexts();
   const webCueStore = new WebCueStore({ storePath: webCuesPath });
   const initialWebCuePool = webCueStore.loadCues();
+  const amrtfLessonRegistry = new AmrtfLessonRegistry({ storePath: amrtfLessonStorePath, fetchImpl: amrtfLessonFetch });
+  if (amrtfLessonAutoRefresh) {
+    // 背景依序更新過期系列；失敗不影響啟動
+    amrtfLessonRegistry.refreshAllStale().catch(() => { });
+  }
   const amrtfCueStore = new AmrtfCueStore({ storePath: amrtfCuesPath });
   const initialAmrtfCuePool = amrtfCueStore.loadCues();
   const overlayCueStore = new OverlayCueStore({ storePath: overlayCuesPath });
@@ -1295,7 +1305,7 @@ export async function createPptStageServer({
     return finalState;
   }
 
-  const server = http.createServer((req, res) => {
+  const server = http.createServer(async (req, res) => {
     const reqUrl = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
     const pathname = decodeURIComponent(reqUrl.pathname);
 
@@ -2031,6 +2041,33 @@ export async function createPptStageServer({
         series: AMRTF_SERIES_CATALOG,
         cues: amrtfCueStore.loadCues()
       }));
+      return;
+    }
+
+    // 各系列官網最新講次：GET /api/amrtf/series/<id>?lessons=1&refresh=1（過期時等最多 8 秒重抓，失敗回舊資料）
+    const amrtfSeriesMatch = pathname.match(/^\/api\/amrtf\/series\/([A-Za-z0-9_-]+)$/);
+    if (amrtfSeriesMatch && req.method === 'GET') {
+      const seriesId = amrtfSeriesMatch[1];
+      const reqUrl = new URL(req.url, 'http://localhost');
+      const withLessons = reqUrl.searchParams.get('lessons') === '1';
+      let info = amrtfLessonRegistry.getInfo(seriesId, { withLessons });
+      if (!info) {
+        res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: '未知系列' }));
+        return;
+      }
+      if (reqUrl.searchParams.get('refresh') === '1' && info.supported && (info.source === 'seed' || !info.fresh)) {
+        const timeout = new Promise((resolve) => setTimeout(() => resolve(null), 8000));
+        await Promise.race([amrtfLessonRegistry.refresh(seriesId), timeout]);
+        info = amrtfLessonRegistry.getInfo(seriesId, { withLessons });
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: true, info }));
+      return;
+    }
+    if (pathname === '/core/amrtf-lesson-logic.mjs' || pathname === '/core/amrtf-series-catalog.mjs') {
+      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
+      res.end(fs.readFileSync(path.join(__dirname, 'src', 'core', pathname.slice('/core/'.length)), 'utf8'));
       return;
     }
 

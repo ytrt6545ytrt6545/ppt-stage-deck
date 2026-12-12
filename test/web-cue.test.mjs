@@ -149,3 +149,15 @@ test('DeckStateMachine: web mode coexists & mutually excludes amrtf, supports au
   assert.equal(sm.getState().activeMedia, null);
   assert.equal(sm.getState().outputMode, 'empty');
 });
+
+test('WebCueParser: parses lamrimlink.com merged-player and keeps old formats', () => {
+  const url = 'https://lamrimlink.com/merged-player#gl1/12A,747~12B,0,240';
+  const c = classifyWebCueUrl(url);
+  assert.equal(c.sourceType, 'merged-player');
+  assert.equal(c.meta.startSec, 747);
+  assert.match(c.meta.rangeLabel, /12A 12:27 → 12B 04:00/);
+  const parsed = parseWebCueInput(`廣論 P20\n${url}`);
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0].sourceType, 'merged-player');
+  assert.equal(classifyWebCueUrl('https://lamrim.xyz/player2/?tch=gl1&af1=12a&st1=747').sourceType, 'lamrim-audio');
+});

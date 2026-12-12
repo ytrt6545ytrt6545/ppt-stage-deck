@@ -2799,6 +2799,30 @@ kbd { background: #ffffff; border: 1px solid var(--hairline-strong); border-radi
 .lamrim-submit-btn { flex-shrink: 0; }
 .lamrim-field-grp { display: inline-flex; align-items: center; gap: 3px; font-weight: 700; white-space: nowrap; }
 .lamrim-num-input { width: 44px; padding: 2px 4px; border: 1px solid var(--hairline-strong); border-radius: 5px; font-size: 11.5px; text-align: center; font-weight: 800; color: var(--text-main); }
+#lamrimP1, #lamrimP2 { width: 60px; }
+
+/* 大慈恩：官網最新講次狀態列與講次清單（浮層，不擠壓原版面） */
+.amrtf-clean-box { position: relative; }
+.amrtf-series-info[data-level="ok"] { color: #1a7f45; font-weight: 700; }
+.amrtf-series-info[data-level="warn"] { color: #a86a00; font-weight: 700; }
+.amrtf-series-info[data-level="error"] { color: #d92b3a; font-weight: 800; }
+.amrtf-lesson-panel { position: absolute; left: 0; right: 0; top: 40px; z-index: 40; max-height: 300px; display: flex; flex-direction: column; background: var(--card-bg); border: 1px solid var(--hairline-strong); border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,0.22); padding: 6px; gap: 6px; }
+.amrtf-lesson-tools { display: flex; gap: 6px; }
+.amrtf-lesson-tools input { flex: 1; min-width: 0; }
+.amrtf-lesson-body { overflow-y: auto; min-height: 0; flex: 1; font-size: 12px; }
+.amrtf-lesson-sec-title { font-weight: 800; font-size: 11px; color: var(--text-muted); margin: 4px 2px 2px; }
+.amrtf-lesson-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.amrtf-lesson-chip { border: 1px solid var(--hairline-strong); border-radius: 6px; background: var(--bg-surface); padding: 2px 8px; cursor: pointer; font-size: 12px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.amrtf-lesson-chip:hover { background: #ffefb1; }
+.amrtf-lesson-chip b { font-weight: 800; margin-right: 4px; }
+.amrtf-vol-head { width: 100%; text-align: left; border: 0; border-top: 1px solid var(--hairline-strong); background: transparent; padding: 5px 2px; cursor: pointer; font-weight: 800; font-size: 12px; display: flex; justify-content: space-between; gap: 8px; color: var(--text-main); }
+.amrtf-vol-head span:last-child { color: var(--text-muted); font-weight: 600; white-space: nowrap; }
+.amrtf-vol-items { display: none; flex-direction: column; }
+.amrtf-vol-items.open { display: flex; }
+.amrtf-lesson-row { text-align: left; border: 0; background: transparent; padding: 3px 8px; cursor: pointer; font-size: 12px; color: var(--text-main); border-radius: 4px; }
+.amrtf-lesson-row:hover { background: #ffefb1; }
+.amrtf-lesson-row b { display: inline-block; min-width: 44px; font-weight: 800; }
+.amrtf-lesson-row small { color: var(--text-muted); margin-left: 6px; }
 .lamrim-arrow { color: var(--text-muted); font-weight: 800; }
 .lamrim-paste-textarea { width: 100%; flex: 1; min-height: 36px; resize: none; border: 1px solid var(--hairline-strong); border-radius: 6px; padding: 5px 8px; font-size: 12px; color: var(--text-main); }
 .lamrim-import-hint { font-size: 11px; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

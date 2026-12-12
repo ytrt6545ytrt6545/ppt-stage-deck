@@ -910,13 +910,19 @@ try {
         // 優先觸發原網站（如 lamrim.xyz / edition-player / YouTube）的原生播放鈕，確保區段起點 seek 與手抄稿字幕捲動完全同步！
         const ytBtn = qOne('.ytp-large-play-button, .ytp-play-button');
         if (ytBtn) { try { ytBtn.click(); } catch {} return 1; }
+        // lamrimlink merged-player：主播放鈕為 .reader-primary-play（暫停時 aria-label=播放）
+        const primaryBtn = qOne('.reader-primary-play');
+        if (primaryBtn && /播放|play/i.test(primaryBtn.getAttribute('aria-label') || '') && !/暫停|pause/i.test(primaryBtn.getAttribute('aria-label') || '')) {
+          try { primaryBtn.click(); } catch {}
+          return 1;
+        }
         const btns = Array.from(qAll('button, [role="button"]'));
         const nativePlayBtn = btns.find((btn) => {
           const rect = btn.getBoundingClientRect ? btn.getBoundingClientRect() : { width: 0, height: 0 };
           if (rect.width <= 0 || rect.height <= 0) return false;
           const sig = ((btn.id || '') + ' ' + (btn.className || '') + ' ' + (btn.getAttribute('aria-label') || '') + ' ' + (btn.getAttribute('title') || '') + ' ' + (btn.innerHTML || '')).toLowerCase();
           const hasPlayIcon = /(fa-play|bi-play|mdi-play|icon-play|play_arrow|play-circle|▶)/.test(sig) || /^\s*播放\s*$/.test((btn.textContent || '').trim());
-          const isPauseOrOther = /(pause|replay|playlist|autoplay|backward|forward|step)/.test(sig);
+          const isPauseOrOther = /(pause|replay|playlist|autoplay|backward|forward|step|快轉|倒退|循環|official-reading-time|reader-floating)/.test(sig);
           return hasPlayIcon && !isPauseOrOther;
         });
         if (nativePlayBtn) {
@@ -952,7 +958,11 @@ try {
         const qAll = root['query' + 'SelectorAll'].bind(root);
         // 1. 優先點擊原網站的原生暫停鈕，讓頁面 UI 與手抄稿同步狀態一致
         const btns = Array.from(qAll('button, [role="button"]'));
-        const nativePauseBtn = btns.find((btn) => {
+        const primaryPause = (() => {
+          const b = root['query' + 'Selector']('.reader-primary-play');
+          return b && /暫停|pause/i.test(b.getAttribute('aria-label') || '') ? b : null;
+        })();
+        const nativePauseBtn = primaryPause || btns.find((btn) => {
           const rect = btn.getBoundingClientRect ? btn.getBoundingClientRect() : { width: 0, height: 0 };
           if (rect.width <= 0 || rect.height <= 0) return false;
           const sig = ((btn.id || '') + ' ' + (btn.className || '') + ' ' + (btn.getAttribute('aria-label') || '') + ' ' + (btn.getAttribute('title') || '') + ' ' + (btn.innerHTML || '')).toLowerCase();
@@ -1063,7 +1073,7 @@ try {
           // /edition-player 對應「縮小文字 / 放大文字」
           if (act === 'small' || act === 'large') {
             const edBtn = clickables.find((el) => {
-              const t = (el.textContent || '').trim();
+              const t = (el.textContent || '').trim() + ' ' + (el.getAttribute('aria-label') || '');
               return act === 'small' ? t.includes('縮小文字') : t.includes('放大文字');
             });
             if (edBtn) { try { edBtn.click(); return 'edition:' + act; } catch {} }
@@ -1089,10 +1099,10 @@ try {
         }
         // Fallback：/edition-player 對應「縮小文字 / 放大文字」
         if (act === 'smaller') {
-          const edBtn = clickables.find((el) => (el.textContent || '').trim().includes('縮小文字'));
+          const edBtn = clickables.find((el) => ((el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '')).includes('縮小文字'));
           if (edBtn) { try { edBtn.click(); return 'edition:smaller'; } catch {} }
         } else if (act === 'larger') {
-          const edBtn = clickables.find((el) => (el.textContent || '').trim().includes('放大文字'));
+          const edBtn = clickables.find((el) => ((el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '')).includes('放大文字'));
           if (edBtn) { try { edBtn.click(); return 'edition:larger'; } catch {} }
         }
         return false;

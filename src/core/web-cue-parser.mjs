@@ -177,6 +177,31 @@ export function classifyWebCueUrl(rawUrl) {
     };
   }
 
+  // 新版連結產生器 (lamrimlink.com/merged-player#gl1/12A,747~12B,0,240)
+  if (host.includes('lamrimlink.com') && pathname.includes('merged-player')) {
+    const hash = decodeURIComponent(urlObj.hash.replace(/^#/, ''));
+    const m = hash.match(/^([^/]+)\/(\d+[AB]?),(\d+)(?:~(\d+[AB]?),(\d+)(?:,(\d+))?)?/i);
+    let rangeLabel = '廣論範圍播放器';
+    let startSec = null;
+    if (m) {
+      const f1 = m[2].toUpperCase();
+      const s1 = formatSecondsToClock(Number(m[3]));
+      startSec = Number(m[3]);
+      if (m[4]) {
+        const f2 = m[4].toUpperCase();
+        const e = formatSecondsToClock(Number(m[6] ?? m[5]));
+        rangeLabel = `${f1} ${s1} → ${f2 !== f1 ? f2 + ' ' : ''}${e}`;
+      } else {
+        rangeLabel = `${f1} ${s1}`;
+      }
+    }
+    return {
+      sourceType: 'merged-player',
+      urlObj,
+      meta: { rangeLabel, videoId: null, startSec }
+    };
+  }
+
   if (host.includes('lamrim-study-helper.pages.dev') && pathname.includes('beilan-reader')) {
     const page = urlObj.searchParams.get('page') || urlObj.searchParams.get('p') || '';
     return {
@@ -227,6 +252,8 @@ function buildDefaultTitle(classified) {
     case 'lamrim-audio':
       return label ? `師父廣論 · ${label}` : '師父廣論手抄音檔';
     case 'edition-player':
+      return label ? `廣論範圍播控 · ${label}` : '廣論範圍播放器';
+    case 'merged-player':
       return label ? `廣論範圍播控 · ${label}` : '廣論範圍播放器';
     case 'beilan-reader':
       return label || '備覽課本逐頁閱讀';

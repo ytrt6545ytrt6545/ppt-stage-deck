@@ -288,7 +288,7 @@ export class LamrimQueryBridge {
       for (const cid of ['result', 'audio-range-result', 'nv-result', 'teacher-result']) {
         const box = root.getElementById(cid);
         if (!box) continue;
-        const a = box['query' + 'Selector']('a[href*="lamrim.xyz/player2/"], a[href*="/edition-player"], a[href*="amrtf.org"]');
+        const a = box['query' + 'Selector']('a[href*="/merged-player"], a[href*="lamrim.xyz/player2/"], a[href*="/edition-player"], a[href*="amrtf.org"]');
         if (a) { a.dataset.prevScanned = '1'; return a.href; }
       }
       return '';
@@ -406,6 +406,7 @@ export class LamrimQueryBridge {
             .filter((a) => !a.dataset.prevScanned)
             .map((a) => ({ href: a.href, text: (a.textContent || '').trim() }))
             .filter((a) =>
+              a.href.includes('/merged-player') ||
               a.href.includes('lamrim.xyz/player2/') ||
               a.href.includes('/edition-player') ||
               a.href.includes('amrtf.org') ||
@@ -413,7 +414,9 @@ export class LamrimQueryBridge {
             );
           if (links.length > 0) {
             const rawText = (box.textContent || '').replace(/\\s+/g, ' ').trim();
-            return JSON.stringify({ found: true, url: links[0].href, summary: rawText.slice(0, 220) });
+            // 新版原站 (lamrimlink.com) 優先取完整範圍的 merged-player 連結；舊格式維持原順序
+            const best = links.find((l) => l.href.includes('/merged-player')) || links[0];
+            return JSON.stringify({ found: true, url: best.href, summary: rawText.slice(0, 220) });
           }
         }
         // 若是同一次查詢產出相同網址（未重建 DOM），等第 4 輪起允許回傳既有連結
@@ -421,7 +424,7 @@ export class LamrimQueryBridge {
           for (const cid of containerIds) {
             const box = root.getElementById(cid);
             if (!box || box.hidden) continue;
-            const a = box['query' + 'Selector']('a[href*="lamrim.xyz/player2/"], a[href*="/edition-player"], a[href*="amrtf.org"]');
+            const a = box['query' + 'Selector']('a[href*="/merged-player"], a[href*="lamrim.xyz/player2/"], a[href*="/edition-player"], a[href*="amrtf.org"]');
             if (a) {
               const rawText = (box.textContent || '').replace(/\\s+/g, ' ').trim();
               return JSON.stringify({ found: true, url: a.href, summary: rawText.slice(0, 220) });

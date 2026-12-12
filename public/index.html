@@ -723,7 +723,16 @@
                           <option value="nv-2000">師父｜南山律備覽 2000</option>
                         </select>
                         <input id="amrtfLessonInput" type="text" class="ppt-quick-input lamrim-text-input" placeholder="講次（如 0522 / 12A / 貼網址）" />
+                        <button id="btnAmrtfLessonList" type="button" class="btn-outline btn-sm" title="展開講次清單（最新 10 講、分卷瀏覽、搜尋）">📋 清單</button>
                         <button id="btnAmrtfAddCue" type="button" class="btn btn-sm lamrim-submit-btn">➕ 送預覽</button>
+                      </div>
+                      <span id="amrtfSeriesInfoLine" class="lamrim-import-hint amrtf-series-info" data-level="none">講次資訊讀取中…</span>
+                      <div id="amrtfLessonPanel" class="amrtf-lesson-panel" style="display:none;">
+                        <div class="amrtf-lesson-tools">
+                          <input id="amrtfGotoInput" type="text" class="ppt-quick-input" placeholder="前往講次（如 0566 / 12A）" />
+                          <input id="amrtfSearchInput" type="text" class="ppt-quick-input" placeholder="搜尋標題關鍵字" />
+                        </div>
+                        <div id="amrtfLessonBody" class="amrtf-lesson-body"></div>
                       </div>
 
                       <!-- 相容隱藏：重複之播放進度條已整併至上方 Master Transport Bar -->
@@ -972,7 +981,7 @@
                             <button id="btnLamrimAddAndPgm" type="button" class="btn btn-sm is-pgm-solid" style="padding:2px 8px; font-size:11px;">🔴 播出</button>
                           </div>
                         </div>
-                        <span id="lamrimImportHint" class="lamrim-import-hint">支援 lamrim.xyz / 範圍播放器 / 備覽 / YouTube 批次貼上</span>
+                        <span id="lamrimImportHint" class="lamrim-import-hint">支援 lamrimlink.com 範圍播放器 / lamrim.xyz / 備覽 / YouTube 批次貼上</span>
                       </div>
                     </div>
                   </div>

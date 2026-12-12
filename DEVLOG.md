@@ -1,4 +1,18 @@
 # PPT Stage Deck - 開發與踩坑日誌 (DEVLOG)
+## [v1.3.7] - 2026-12-12 (廣論查播新版連結相容＋頁數上限；大慈恩官網最新講次記錄／驗證／講次清單；`npm test` 125 項 123 通過 / 0 失敗 / 2 略過，Exit Code 0)
+### 踩坑紀錄
+1. **廣論查詢回 400「查無對應講解」**：原站（廣論時時聽-連結產生器 3.0）改輸出 `https://lamrimlink.com/merged-player#gl1/12A,747~12B,0,240`，[lamrim-query-bridge.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/lamrim-query-bridge.mjs) 的連結過濾只認 `lamrim.xyz/player2`、`/edition-player`，抓不到。解法：只「新增」`/merged-player` 的選擇器與判斷並優先採用，舊格式保留；[web-cue-parser.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/web-cue-parser.mjs) 新增 `merged-player` 類型（解析起訖面與秒數）。
+2. **範圍播放器在舞台上按錯鍵**：[web-stage-controller.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/web-stage-controller.mjs) 的通用「▶」比對會點到「▶▶ 快轉 10 秒」（音檔跳約 13 秒、沒續播）；暫停鈕「Ⅱ」比對不到；字級鈕文字只在 `aria-label`。解法：優先用 `.reader-primary-play`（依 aria 判斷播放／暫停），排除 快轉／倒退／循環／official-reading-time／reader-floating，字級比對同時看 `textContent` 與 `aria-label`。
+3. **網頁舞台被黑色畫面蓋住（真機實測找到）**：置頂哨兵的標題清單沒有網頁舞台視窗標題「合併範圍播放｜廣論時時聽…」，哨兵把網頁舞台當入侵者，反而一直把全黑的 Stage Display 抬到它上面。解法：[zorder-guard-worker.ps1](file:///d:/AI-made/projects/ppt-stage-deck/scripts/zorder-guard-worker.ps1) 預設標題加入「廣論時時聽」（用 `[char]` 組字，維持純 ASCII）。實測第二螢幕 4 個取樣點 `WindowFromPoint` 皆為網頁舞台，截圖非黑。**限制**：YouTube 等其他網頁標題不在清單內，刻意不加（會連使用者平常的 YouTube 視窗一起守住）；舊 lamrim.xyz 頁面標題未實測。
+4. **停測試伺服器不要強殺**：`Stop-Process` 會讓舞台 Chrome 變孤兒並蓋住畫面，造成後續實機驗證失真；改用 `POST /api/shutdown` 優雅關閉。
+### 新功能
+- **廣論頁數上限（前端）**：廣論 1~560、備覽 1~252（原站實測）；行數不寫死，原站錯誤（如「第 20 頁僅有 13 行」）原文顯示；備覽 2000 年版提示「錄音對照約至第 113 頁」；老師系列（廣海明月／奢摩他／毗缽舍那）隱藏頁行與原文分頁；切換版本即更新上限與提示。
+- **大慈恩官網最新講次**：官網 11 個系列的目錄頁為靜態 HTML（功德花海無目錄），由 [amrtf-lesson-logic.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/amrtf-lesson-logic.mjs)（0-DOM，瀏覽器／Node 共用：解析、驗證、分卷、搜尋）與 [amrtf-lesson-registry.mjs](file:///d:/AI-made/projects/ppt-stage-deck/src/core/amrtf-lesson-registry.mjs)（抓取、落地 `assets/amrtf-cues/series-latest.json`、6 小時 TTL、失敗保留舊資料＋內建種子）。伺服器啟動背景依序更新過期系列；`GET /api/amrtf/series/<id>?lessons=1&refresh=1`。目錄頁 `book-range` 由 JS 填，卷範圍改由講次自行推算；A/B 面最新顯示為 `160B`。
+- **驗證規則**：資料新鮮且超過最新 → 紅字擋下送出（「官網目前最新到第 02 講」）；離線／過期／無資料 → 只警告、仍可送出。
+- **講次清單**：「📋 清單」浮層：最新 10 講（新→舊）、依卷手風琴（一次一卷）、前往講次、標題／卷名搜尋；文字輸入仍為主要操作。
+- **驗證**：新增 [amrtf-lesson.test.mjs](file:///d:/AI-made/projects/ppt-stage-deck/test/amrtf-lesson.test.mjs)（解析去重、A/B 標籤、新鮮／過期驗證、抓取落地與失敗保留）；真機網頁實測 ggl 575、南普陀 160B、9999／161A 被擋、清單與搜尋可用。
+- **避坑**：`createServer` 回呼改為 `async` 以支援等待重抓；測試用暫存路徑不會連官網（僅預設正式路徑才自動更新）。
+
 ## [v1.3.6] - 2026-12-12 (第二螢幕 Z-Order 哨兵；`npm test` 120 項 118 通過 / 0 失敗 / 2 略過，Exit Code 0)
 ### 踩坑紀錄
 1. **第二螢幕被其他軟體蓋住**：

@@ -101,6 +101,16 @@ import {
   computeVisualKeyBoxMetrics,
   computeClampedOverlayTopLeft
 } from '/core/overlay-logic.mjs';
+import { getAmrtfSeries } from '/core/amrtf-series-catalog.mjs';
+import {
+  validateLessonInput,
+  formatLatest,
+  lessonLabel,
+  inputToLessonNumber,
+  pickRecentLessons,
+  groupLessonsByVolume,
+  searchLessons
+} from '/core/amrtf-lesson-logic.mjs';
 
 let currentState = null;
 let ws = null;
@@ -347,6 +357,7 @@ function getWebCueSourceBadge(sourceType) {
     case 'lamrim-audio':
       return { text: '📖 廣論音檔', style: '' };
     case 'edition-player':
+    case 'merged-player':
       return { text: '🎞️ 範圍播控', style: '' };
     case 'beilan-reader':
       return { text: '📚 備覽課本', style: '' };
@@ -4372,8 +4383,52 @@ function bindEvents() {
     if (wrap) wrap.style.display = e.target.value === 'time' ? 'inline-flex' : 'none';
   });
 
+  // 各版本的頁數上限（原站實測：廣論 560 頁；備覽 252 頁）。行數不寫死，交給原站回報。
+  const LAMRIM_COURSE_RULES = {
+    gl1: { maxPage: 560, pageQuery: true },
+    fengshan: { maxPage: 560, pageQuery: true },
+    nv1991: { maxPage: 252, pageQuery: true },
+    nv2000: { maxPage: 252, pageQuery: true, hint: '2000 年版僅收錄 40 卷，錄音對照約至第 113 頁，之後的頁數可能查無錄音' },
+    ggl: { pageQuery: false },
+    sam: { pageQuery: false },
+    vip: { pageQuery: false }
+  };
+  const LAMRIM_PAGE_DEFAULT_HINT = '支援 LL3 倒數行，查完自動入列並直送左窗預監 (PVW)';
+
+  function applyLamrimCourseUi() {
+    const course = document.getElementById('lamrimCourseSelect')?.value || 'gl1';
+    const rule = LAMRIM_COURSE_RULES[course] || LAMRIM_COURSE_RULES.gl1;
+    // 老師系列沒有課本頁行／原文，隱藏這兩個子分頁，並自動切到音檔
+    ['page', 'text'].forEach((name) => {
+      const tabBtn = document.querySelector(`.btn-lamrim-subtab[data-lamrim-subtab="${name}"]`);
+      if (tabBtn) tabBtn.style.display = rule.pageQuery ? '' : 'none';
+    });
+    if (!rule.pageQuery) {
+      const active = document.querySelector('.btn-lamrim-subtab.active');
+      const cur = active?.dataset.lamrimSubtab;
+      if (cur === 'page' || cur === 'text') {
+        document.querySelector('.btn-lamrim-subtab[data-lamrim-subtab="audio"]')?.click();
+      }
+    }
+    ['lamrimP1', 'lamrimP2'].forEach((id) => {
+      const el = document.getElementById(id);
+      if (!el || !rule.maxPage) return;
+      el.max = String(rule.maxPage);
+      el.placeholder = `1~${rule.maxPage}`;
+      if (Number(el.value) > rule.maxPage) el.value = String(rule.maxPage);
+    });
+    const statusEl = document.getElementById('lamrimQueryStatusPage');
+    if (statusEl) {
+      const range = rule.maxPage ? `頁數 1~${rule.maxPage}。` : '';
+      statusEl.textContent = `${range}${rule.hint ? rule.hint + '。' : LAMRIM_PAGE_DEFAULT_HINT}`;
+    }
+  }
+  document.getElementById('lamrimCourseSelect')?.addEventListener('change', applyLamrimCourseUi);
+  applyLamrimCourseUi();
+
   async function runNativeLamrimQuery(tab, statusElId, btnElId) {
     const course = document.getElementById('lamrimCourseSelect')?.value || 'gl1';
+    const rule = LAMRIM_COURSE_RULES[course] || LAMRIM_COURSE_RULES.gl1;
     const statusEl = document.getElementById(statusElId);
     const btnEl = document.getElementById(btnElId);
     const payload = { course, tab, sendToPvw: true };
@@ -4386,6 +4441,13 @@ function bindEvents() {
       if (!payload.p1 || !payload.l1) {
         if (statusEl) statusEl.textContent = '⚠️ 請填寫起始頁碼與行數';
         return;
+      }
+      if (rule.maxPage) {
+        const bad = [payload.p1, payload.p2].find((p) => !(Number(p) >= 1 && Number(p) <= rule.maxPage));
+        if (bad !== undefined) {
+          if (statusEl) statusEl.textContent = `⚠️ 此版本只有第 1～${rule.maxPage} 頁，請修改頁碼（目前：${bad}）`;
+          return;
+        }
       }
     } else if (tab === 'text') {
       payload.startText = (document.getElementById('lamrimStartText')?.value || '').trim();
@@ -5030,6 +5092,243 @@ function bindEvents() {
     sendAmrtfCommand('play_interval', { start: startSec, end: finalEnd, loop: false });
   });
 
+  // ── 官網最新講次記錄 / 輸入驗證 / 講次清單（資料由 /api/amrtf/series/<id> 提供，邏輯在 core/amrtf-lesson-logic.mjs）
+  const amrtfSeriesInfoCache = {};
+  let amrtfSeriesLoadToken = 0;
+
+  function currentAmrtfSeries() {
+    return getAmrtfSeries(document.getElementById('amrtfSeriesSelect')?.value || 'ggl');
+  }
+
+  function amrtfInfoForValidation(info) {
+    if (!info) return null;
+    return { ...info, lessonNumbers: (info.lessons || []).map((l) => l.n) };
+  }
+
+  function formatAmrtfFetchedAt(ts) {
+    if (!ts) return '';
+    const d = new Date(ts);
+    const p = (x) => String(x).padStart(2, '0');
+    return `${d.getMonth() + 1}/${d.getDate()} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  }
+
+  function refreshAmrtfValidationUi() {
+    const series = currentAmrtfSeries();
+    const info = amrtfSeriesInfoCache[series.id] || null;
+    const inputEl = document.getElementById('amrtfLessonInput');
+    const lineEl = document.getElementById('amrtfSeriesInfoLine');
+    const btn = document.getElementById('btnAmrtfAddCue');
+    const val = validateLessonInput(series, inputEl?.value || '', amrtfInfoForValidation(info));
+    let text;
+    let level;
+    if (info && info.supported === false) {
+      text = '此系列沒有講次目錄，請直接貼上網址或代號';
+      level = 'none';
+    } else if (info === null) {
+      text = '⏳ 正在讀取官網最新講次…';
+      level = 'none';
+    } else if (val.message && (val.level === 'error' || val.level === 'warn')) {
+      text = `${val.level === 'error' ? '⛔' : '⚠️'} ${val.message}`;
+      level = val.level;
+    } else if (info.latestN === null || info.latestN === undefined) {
+      text = '⚠️ 尚未取得官網最新講次，仍可送出';
+      level = 'warn';
+    } else if (info.fresh) {
+      text = `✅ 官網目前最新到${formatLatest(series, info.latestN)}（${formatAmrtfFetchedAt(info.fetchedAt)} 更新）`;
+      level = 'ok';
+    } else {
+      const when = info.fetchedAt ? `${formatAmrtfFetchedAt(info.fetchedAt)} 的記錄` : '內建記錄';
+      text = `⚠️ 離線或尚未更新：${when}最新到${formatLatest(series, info.latestN)}，仍可送出`;
+      level = 'warn';
+    }
+    if (lineEl) {
+      lineEl.textContent = text;
+      lineEl.dataset.level = level;
+      lineEl.title = info?.lastError ? `上次更新失敗：${info.lastError}` : '';
+    }
+    if (btn) {
+      const blocked = Boolean((inputEl?.value || '').trim()) && !val.allowSend;
+      btn.disabled = blocked;
+      btn.title = blocked ? val.message : '';
+    }
+    return val;
+  }
+
+  async function loadAmrtfSeriesInfo(seriesId) {
+    const token = ++amrtfSeriesLoadToken;
+    try {
+      const quick = await (await fetch(`/api/amrtf/series/${encodeURIComponent(seriesId)}?lessons=1`)).json();
+      if (quick.ok) amrtfSeriesInfoCache[seriesId] = quick.info;
+    } catch { /* 離線仍可用 */ }
+    if (token === amrtfSeriesLoadToken) refreshAmrtfValidationUi();
+    // 過期或只有種子資料時，請伺服器重抓官網（最多等 8 秒）
+    const cached = amrtfSeriesInfoCache[seriesId];
+    if (!cached || !cached.fresh) {
+      try {
+        const fresh = await (await fetch(`/api/amrtf/series/${encodeURIComponent(seriesId)}?lessons=1&refresh=1`)).json();
+        if (fresh.ok) amrtfSeriesInfoCache[seriesId] = fresh.info;
+      } catch { /* 保留舊資料 */ }
+      if (token === amrtfSeriesLoadToken) refreshAmrtfValidationUi();
+      renderAmrtfLessonPanel();
+    }
+  }
+
+  function applyAmrtfSeriesUi() {
+    const series = currentAmrtfSeries();
+    const inputEl = document.getElementById('amrtfLessonInput');
+    if (inputEl) {
+      inputEl.value = '';
+      inputEl.placeholder = `講次（${series.placeholder} / 貼網址）`;
+    }
+    const panel = document.getElementById('amrtfLessonPanel');
+    if (panel) panel.style.display = 'none';
+    const listBtn = document.getElementById('btnAmrtfLessonList');
+    if (listBtn) listBtn.style.display = series.mode === 'slug' ? 'none' : '';
+    refreshAmrtfValidationUi();
+    loadAmrtfSeriesInfo(series.id);
+  }
+
+  function pickAmrtfLesson(n) {
+    const series = currentAmrtfSeries();
+    const inputEl = document.getElementById('amrtfLessonInput');
+    if (inputEl) inputEl.value = n === 0 ? '0' : lessonLabel(series, n);
+    const panel = document.getElementById('amrtfLessonPanel');
+    if (panel) panel.style.display = 'none';
+    refreshAmrtfValidationUi();
+    inputEl?.focus();
+  }
+
+  let amrtfOpenVolume = -1;
+  function renderAmrtfLessonPanel() {
+    const panel = document.getElementById('amrtfLessonPanel');
+    const body = document.getElementById('amrtfLessonBody');
+    if (!panel || !body || panel.style.display === 'none') return;
+    const series = currentAmrtfSeries();
+    const info = amrtfSeriesInfoCache[series.id];
+    const lessons = info?.lessons || [];
+    body.textContent = '';
+    if (!lessons.length) {
+      const empty = document.createElement('div');
+      empty.className = 'amrtf-lesson-sec-title';
+      empty.textContent = '尚無講次清單（需連上官網後才會建立），可直接輸入講次';
+      body.appendChild(empty);
+      return;
+    }
+    const mkRow = (it) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'amrtf-lesson-row';
+      b.dataset.lessonN = String(it.n);
+      const strong = document.createElement('b');
+      strong.textContent = lessonLabel(series, it.n);
+      b.appendChild(strong);
+      b.appendChild(document.createTextNode(it.title || it.chapter || ''));
+      if (it.title && it.chapter) {
+        const sm = document.createElement('small');
+        sm.textContent = it.chapter;
+        b.appendChild(sm);
+      }
+      b.addEventListener('click', () => pickAmrtfLesson(it.n));
+      return b;
+    };
+    const keyword = (document.getElementById('amrtfSearchInput')?.value || '').trim();
+    if (keyword) {
+      const hits = searchLessons(series, lessons, keyword, 60);
+      const t = document.createElement('div');
+      t.className = 'amrtf-lesson-sec-title';
+      t.textContent = hits.length ? `搜尋結果（${hits.length}${hits.length >= 60 ? '+' : ''} 筆）` : '找不到符合的講次';
+      body.appendChild(t);
+      hits.forEach((it) => body.appendChild(mkRow(it)));
+      return;
+    }
+    const t1 = document.createElement('div');
+    t1.className = 'amrtf-lesson-sec-title';
+    t1.textContent = '最新 10 講（新→舊）';
+    body.appendChild(t1);
+    const chips = document.createElement('div');
+    chips.className = 'amrtf-lesson-chips';
+    pickRecentLessons(lessons, 10).forEach((it) => {
+      const c = document.createElement('button');
+      c.type = 'button';
+      c.className = 'amrtf-lesson-chip';
+      c.title = it.title || it.chapter || '';
+      const strong = document.createElement('b');
+      strong.textContent = lessonLabel(series, it.n);
+      c.appendChild(strong);
+      c.appendChild(document.createTextNode((it.title || it.chapter || '').slice(0, 12)));
+      c.addEventListener('click', () => pickAmrtfLesson(it.n));
+      chips.appendChild(c);
+    });
+    body.appendChild(chips);
+    const t2 = document.createElement('div');
+    t2.className = 'amrtf-lesson-sec-title';
+    t2.textContent = '依卷瀏覽（一次展開一卷）';
+    body.appendChild(t2);
+    groupLessonsByVolume(lessons).forEach((g, idx) => {
+      const head = document.createElement('button');
+      head.type = 'button';
+      head.className = 'amrtf-vol-head';
+      const nm = document.createElement('span');
+      nm.textContent = g.name;
+      const rg = document.createElement('span');
+      rg.textContent = g.from === g.to ? lessonLabel(series, g.from) : `${lessonLabel(series, g.from)}～${lessonLabel(series, g.to)}`;
+      head.appendChild(nm);
+      head.appendChild(rg);
+      const list = document.createElement('div');
+      list.className = 'amrtf-vol-items' + (idx === amrtfOpenVolume ? ' open' : '');
+      list.dataset.volIdx = String(idx);
+      g.items.forEach((it) => list.appendChild(mkRow(it)));
+      head.addEventListener('click', () => {
+        const willOpen = !list.classList.contains('open');
+        body.querySelectorAll('.amrtf-vol-items.open').forEach((el) => el.classList.remove('open'));
+        amrtfOpenVolume = willOpen ? idx : -1;
+        if (willOpen) list.classList.add('open');
+      });
+      body.appendChild(head);
+      body.appendChild(list);
+    });
+  }
+
+  function gotoAmrtfLesson() {
+    const series = currentAmrtfSeries();
+    const info = amrtfSeriesInfoCache[series.id];
+    const raw = document.getElementById('amrtfGotoInput')?.value || '';
+    const n = inputToLessonNumber(series, raw);
+    const body = document.getElementById('amrtfLessonBody');
+    if (n === null || Number.isNaN(n) || !body) return;
+    const lessons = info?.lessons || [];
+    const idx = groupLessonsByVolume(lessons).findIndex((g) => n >= g.from && n <= g.to && g.items.some((it) => it.n === n));
+    if (idx < 0) {
+      const lineEl = document.getElementById('amrtfSeriesInfoLine');
+      if (lineEl) { lineEl.textContent = `⚠️ 清單中找不到 ${lessonLabel(series, n)}`; lineEl.dataset.level = 'warn'; }
+      return;
+    }
+    const searchEl = document.getElementById('amrtfSearchInput');
+    if (searchEl) searchEl.value = '';
+    amrtfOpenVolume = idx;
+    renderAmrtfLessonPanel();
+    const row = body.querySelector(`.amrtf-vol-items.open [data-lesson-n="${n}"]`);
+    if (row) {
+      row.scrollIntoView({ block: 'center' });
+      row.style.background = '#ffefb1';
+    }
+  }
+
+  document.getElementById('amrtfSeriesSelect')?.addEventListener('change', applyAmrtfSeriesUi);
+  document.getElementById('amrtfLessonInput')?.addEventListener('input', refreshAmrtfValidationUi);
+  document.getElementById('btnAmrtfLessonList')?.addEventListener('click', () => {
+    const panel = document.getElementById('amrtfLessonPanel');
+    if (!panel) return;
+    const open = panel.style.display === 'none';
+    panel.style.display = open ? 'flex' : 'none';
+    if (open) renderAmrtfLessonPanel();
+  });
+  document.getElementById('amrtfSearchInput')?.addEventListener('input', renderAmrtfLessonPanel);
+  document.getElementById('amrtfGotoInput')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') gotoAmrtfLesson();
+  });
+  applyAmrtfSeriesUi();
+
   async function submitAddAmrtfCue() {
     const seriesId = document.getElementById('amrtfSeriesSelect')?.value || 'ggl';
     const inputEl = document.getElementById('amrtfLessonInput');
@@ -5037,6 +5336,11 @@ function bindEvents() {
     const lessonInput = (inputEl?.value || '').trim();
     if (!lessonInput) {
       if (hintEl) hintEl.textContent = '⚠️ 請輸入講次（如 0566、12A）或貼上 amrtf.org 網址';
+      return;
+    }
+    const check = refreshAmrtfValidationUi();
+    if (!check.allowSend) {
+      if (hintEl) hintEl.textContent = `⛔ ${check.message}`;
       return;
     }
     try {
@@ -5051,6 +5355,7 @@ function bindEvents() {
         return;
       }
       if (inputEl) inputEl.value = '';
+      refreshAmrtfValidationUi();
       currentAmrtfDockTarget = 'pvw';
       if (data.state) renderState(data.state);
       if (hintEl) hintEl.textContent = `✅ 已加入並送入預覽 (PVW)：${data.cue?.title || ''}`;

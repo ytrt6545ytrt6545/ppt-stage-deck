@@ -149,6 +149,8 @@ public static class ZGuard
             w.Guard = IsGuardWin(w.Title, w.Cls);
             if (!w.Guard)
             {
+                // PowerPoint modal dialogs (macro MsgBox etc.) must stay above the stage, never be "fought".
+                if (w.Cls == "#32770" && ProcName(w.Pid).Equals("POWERPNT", StringComparison.OrdinalIgnoreCase)) return true;
                 int ex = GetWindowLongW(h, GWL_EXSTYLE);
                 if ((ex & WS_EX_TRANSPARENT) != 0) return true;
                 if ((ex & WS_EX_LAYERED) != 0)
@@ -325,7 +327,9 @@ $defaultTitles = @(
     "$([char]0x5ee3)$([char]0x6d77)$([char]0x660e)$([char]0x6708)",
     "$([char]0x5927)$([char]0x6148)$([char]0x6069)",
     'clear-moonlight-great-ocean',
-    'amrtf.org'
+    'amrtf.org',
+    # Web stage (lamrim pages): title contains "lamrim shishi ting" (U+5EE3 U+8AD6 U+6642 U+6642 U+807D)
+    "$([char]0x5ee3)$([char]0x8ad6)$([char]0x6642)$([char]0x6642)$([char]0x807d)"
 )
 $joined = if ($env:GUARD_TITLES) { $env:GUARD_TITLES } else { $defaultTitles -join '|' }
 [ZGuard]::RunGuard($joined)
